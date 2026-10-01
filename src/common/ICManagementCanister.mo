@@ -182,7 +182,11 @@ module {
     canister_id : canister_id;
     sender_canister_version : ?Nat64;
   };
-  public type log_visibility = { #controllers; #public_ };
+  public type log_visibility = {
+    #controllers;
+    #public_;
+    #allowed_viewers : [Principal];
+  };
   public type millisatoshi_per_byte = Nat64;
   public type node_metrics = {
     num_block_failures_total : Nat64;

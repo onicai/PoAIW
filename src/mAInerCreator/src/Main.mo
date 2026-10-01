@@ -26,9 +26,6 @@ persistent actor class MainerCreatorCanister() = this {
 
     var MASTER_CANISTER_ID : Text = "r5m5y-diaaa-aaaaa-qanaa-cai"; // prd
 
-    // Maintainer principals. Together with this canister they form the canonical
-    // controller set of every mAIner: exactly three, no more, no less.
-    // Same on all networks. Post-SNS these are replaced by SNS root.
     transient let MAINTAINER_PRINCIPAL_1 : Text = "cda4n-7jjpo-s4eus-yjvy7-o6qjc-vrueo-xd2hh-lh5v2-k7fpf-hwu5o-yqe";
     transient let MAINTAINER_PRINCIPAL_2 : Text = "chfec-vmrjj-vsmhw-uiolc-dpldl-ujifg-k6aph-pwccq-jfwii-nezv4-2ae";
 
@@ -48,7 +45,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return "Unauthorized";
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return "Unauthorized";
         };
         return MASTER_CANISTER_ID;
@@ -86,7 +83,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return #Err(#Unauthorized);
         };
         return #Ok(List.toArray(cyclesTransactionsStorage));
@@ -182,7 +179,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return 0;
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return 0;
         };
 
@@ -207,7 +204,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return 0;
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return 0;
         };
 
@@ -255,7 +252,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return #Err(#Unauthorized);
         };
 
@@ -355,6 +352,66 @@ persistent actor class MainerCreatorCanister() = this {
     // Separate storage for LLM canister wasm SHA-256 hashes (to avoid modifying ModelCreationArtefacts type)
     private transient var llmCanisterWasmSha256ByModel = HashMap.HashMap<Text, Text>(0, Text.equal, Text.hash);
     private var llmCanisterWasmSha256ByModelStable : [(Text, Text)] = [];
+
+    //-------------------------------------------------------------------------
+    // Admin RBAC Storage
+    // Needed because, post-SNS decentralization, controller-gated endpoints are
+    // only callable by NNS/SNS root — role-based admin is the remaining path.
+    //-------------------------------------------------------------------------
+    var adminRoleAssignmentsStable : [(Text, Types.AdminRoleAssignment)] = [];
+    transient var adminRoleAssignmentsStorage : HashMap.HashMap<Text, Types.AdminRoleAssignment> = HashMap.HashMap(0, Text.equal, Text.hash);
+
+    private func putAdminRole(principal : Text, assignment : Types.AdminRoleAssignment) : Bool {
+        adminRoleAssignmentsStorage.put(principal, assignment);
+        return true;
+    };
+
+    private func getAdminRole(principal : Text) : ?Types.AdminRoleAssignment {
+        switch (adminRoleAssignmentsStorage.get(principal)) {
+            case (null) { return null; };
+            case (?assignment) { return ?assignment; };
+        };
+    };
+
+    private func removeAdminRole(principal : Text) : Bool {
+        switch (adminRoleAssignmentsStorage.get(principal)) {
+            case (null) { return false; };
+            case (?_) {
+                let _ = adminRoleAssignmentsStorage.remove(principal);
+                return true;
+            };
+        };
+    };
+
+    private func getAllAdminRoles() : [Types.AdminRoleAssignment] {
+        let assignments : Iter.Iter<Types.AdminRoleAssignment> = adminRoleAssignmentsStorage.vals();
+        return Iter.toArray(assignments);
+    };
+
+    // Helper function to check admin permissions
+    private func hasAdminRole(principal : Principal, requiredRole : Types.AdminRole) : Bool {
+        // Controllers automatically have all permissions
+        if (Principal.isController(principal)) {
+            return true;
+        };
+
+        // Check for assigned role
+        let principalText = Principal.toText(principal);
+        switch (getAdminRole(principalText)) {
+            case (null) { return false; };
+            case (?assignment) {
+                switch (assignment.role, requiredRole) {
+                    // AdminUpdate includes AdminQuery
+                    case (#AdminUpdate, #AdminQuery) { true };
+                    case (#AdminUpdate, #AdminUpdate) { true };
+                    // AdminQuery only has query permissions
+                    case (#AdminQuery, #AdminQuery) { true };
+                    // All other combinations fail
+                    case _ { false };
+                };
+            };
+        };
+    };
 
     private func getModelCreationArtefacts(selectedModel : Types.SelectableMainerLLMs) : ?Types.ModelCreationArtefacts {
         switch (selectedModel) {
@@ -682,20 +739,13 @@ persistent actor class MainerCreatorCanister() = this {
                 // CMC based approach, allows to specify the subnet
                 let subnetCtrl : Text = configurationInput.mainerConfig.subnetCtrl;
                 let cyclesToAttach : Nat = configurationInput.cyclesCreateMainerctrlMcMainerctrl;
-                // Canonical controller set for a mAIner: this canister plus the two
-                // maintainer principals. Exactly these three, no more, no less.
-                //
                 // The owner is deliberately NOT a controller. A controller can install
                 // arbitrary code, which let owners drain cycles from mAIners they had
                 // sold and made every marketplace transfer unsafe. Owners get the
                 // #AdminQuery role instead (assigned in setupCanister), which covers
                 // every read-only owner-facing endpoint, and updateAgentSettings
                 // verifies ownership against GameState.
-                let controllers : [Principal] = [
-                    Principal.fromActor(this),
-                    Principal.fromText(MAINTAINER_PRINCIPAL_1),
-                    Principal.fromText(MAINTAINER_PRINCIPAL_2),
-                ];
+                let controllers : [Principal] = [Principal.fromActor(this)];
                 D.print("mAInerCreator: createCanister - Calling CMC.create_canister_on_subnet targeting subnet " # subnetCtrl # " with " # debug_show(cyclesToAttach) # " cycles.");
                 let createCanisterWithCMCResult = await CreateCanisterWithCMC.createCanisterOnSubnet(cyclesToAttach, subnetCtrl, ?controllers);
                 var canister_id = Principal.fromText("aaaaa-aa"); // Placeholder
@@ -707,6 +757,13 @@ persistent actor class MainerCreatorCanister() = this {
                         D.print("mAInerCreator: createCanister - CMC.create_canister_on_subnet failed with error: " # errorMessage);
                         return #Err(#Other("mAInerCreator: createCanister - CMC.create_canister_on_subnet failed with error: " # errorMessage));
                     };
+                };
+
+                // A ShareAgent has no maintainer among its controllers, so give them log
+                // access instead. Best-effort: a failed settings update must not fail a
+                // creation the user has paid for - the next upgrade sets it again.
+                if (not (await setMainerLogViewers(canister_id))) {
+                    D.print("mAInerCreator: createCanister - could not set log viewers on " # Principal.toText(canister_id) # " - continuing");
                 };
 
                 // --------------------------------------------------------------------
@@ -1515,6 +1572,14 @@ persistent actor class MainerCreatorCanister() = this {
                 };
 
                 // --------------------------------------------------
+                // Re-assert the maintainers' log access. This is how a ShareAgent created
+                // before the sole-controller change picks up its log viewers.
+                // Best-effort: never fail an upgrade over it.
+                if (not (await setMainerLogViewers(canisterPrincipal))) {
+                    D.print("mAInerCreator ("  # debug_show (mainerAgentCanisterType) # "): upgradeMainerctrl (" # canisterAddress # ") - could not set log viewers - continuing");
+                };
+
+                // --------------------------------------------------
                 // We are also updating the GameState & ShareService settings, just in case they were not properly set or they have been upgraded since initial install
 
                 // Set Game State canister address
@@ -1728,6 +1793,13 @@ persistent actor class MainerCreatorCanister() = this {
                     case _ {
                         // all good, continue
                     };
+                };
+
+                // --------------------------------------------------
+                // Re-assert the maintainers' log access, the same way upgradeMainerctrl
+                // does. Best-effort: never fail a reinstall over it.
+                if (not (await setMainerLogViewers(canisterPrincipal))) {
+                    D.print("mAInerCreator ("  # debug_show (mainerAgentCanisterType) # "): reinstallMainerctrl (" # canisterAddress # ") - could not set log viewers - continuing");
                 };
 
                 // --------------------------------------------------
@@ -1954,6 +2026,166 @@ persistent actor class MainerCreatorCanister() = this {
         };
     };
 
+    // The maintainers are not controllers of a #ShareAgent, but they still need to read
+    // its logs to debug the fleet. log_visibility #allowed_viewers grants exactly that:
+    // fetch_canister_logs and nothing else. It is additive to the controllers, so it
+    // never takes log access away from anyone.
+    //
+    // update_settings leaves every field that is not supplied unchanged, so this needs
+    // no canister_status read first and cannot clobber the controllers or any other
+    // setting.
+    //
+    // Returns false instead of trapping: every caller treats log viewers as best-effort,
+    // because a failed settings tweak must never fail a paid canister creation or an
+    // upgrade.
+    private func setMainerLogViewers(canisterId : Principal) : async Bool {
+        try {
+            await IC0.update_settings({
+                canister_id = canisterId;
+                settings = {
+                    controllers : ?[Principal] = null;
+                    compute_allocation : ?Nat = null;
+                    freezing_threshold : ?Nat = null;
+                    log_visibility = ?#allowed_viewers([
+                        Principal.fromText(MAINTAINER_PRINCIPAL_1),
+                        Principal.fromText(MAINTAINER_PRINCIPAL_2),
+                    ]);
+                    memory_allocation : ?Nat = null;
+                    reserved_cycles_limit : ?Nat = null;
+                    wasm_memory_limit : ?Nat = null;
+                };
+                sender_canister_version : ?Nat64 = null;
+            });
+            D.print("mAInerCreator: setMainerLogViewers - set allowed_viewers on " # Principal.toText(canisterId));
+            return true;
+        } catch (e) {
+            D.print("mAInerCreator: setMainerLogViewers - FAILED on " # Principal.toText(canisterId) # " Error: " # Error.message(e));
+            return false;
+        };
+    };
+
+    // -------------------------------------------------------------------------------
+    // Admin RBAC management, for the roles on THIS canister.
+    //
+    // Not to be confused with assignAdminRoleOnMainerCanister / revokeAdminRoleOnMainerCanister
+    // below, which are GameState-gated and act on a mAIner.
+    // -------------------------------------------------------------------------------
+
+    // Add an admin role assignment (controller-only)
+    public shared (msg) func assignAdminRole(input : Types.AssignAdminRoleInputRecord) : async Types.AdminRoleAssignmentResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+
+        let assignment : Types.AdminRoleAssignment = {
+            principal = input.principal;
+            role = input.role;
+            assignedBy = Principal.toText(msg.caller);
+            assignedAt = Nat64.fromNat(Int.abs(Time.now()));
+            note = input.note;
+        };
+
+        // Store the assignment (replaces any existing assignment for this principal)
+        let _ = putAdminRole(input.principal, assignment);
+
+        #Ok(assignment);
+    };
+
+    // Remove an admin role assignment (controller-only)
+    public shared (msg) func revokeAdminRole(principal : Text) : async Types.TextResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+
+        let removed = removeAdminRole(principal);
+        if (removed) {
+            #Ok("Admin role revoked for principal: " # principal);
+        } else {
+            #Err(#Other("No admin role found for principal: " # principal));
+        };
+    };
+
+    // #AdminQuery rather than isController, unlike the sibling canisters: post-SNS the
+    // maintainers hold only #AdminQuery, and without this they cannot read back their own
+    // roles.
+    public shared query (msg) func getAdminRoles() : async Types.AdminRoleAssignmentsResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
+            return #Err(#Unauthorized);
+        };
+
+        #Ok(getAllAdminRoles());
+    };
+
+    // Re-take controllership of ONE ShareAgent, for a maintenance window.
+    //
+    // A ShareAgent's sole controller is this canister, so stop/start/snapshot/status and
+    // the whole upgrade pipeline are unavailable to the maintainers until they are
+    // controllers again. This is the only way back in. There is deliberately no
+    // counterpart: once they ARE controllers they remove themselves directly with
+    //   dfx canister update-settings <id> --remove-controller <p> --yes
+    //
+    // isController, not #AdminUpdate: post-SNS the DAO lends controllership of this
+    // canister with a DeregisterDappCanisters proposal that keeps SNS root in
+    // new_controllers. Granting controllership of the fleet should cost a vote.
+    //
+    // No check that mainerCanisterId really is a ShareAgent: update_settings only succeeds
+    // where this canister is already a controller, and the only canisters that holds for
+    // are the ones it created.
+    public shared (msg) func addMaintainerControllersToMainerAdmin(mainerCanisterId : Principal) : async Types.TextResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+
+        let maintainer1 = Principal.fromText(MAINTAINER_PRINCIPAL_1);
+        let maintainer2 = Principal.fromText(MAINTAINER_PRINCIPAL_2);
+        let address = Principal.toText(mainerCanisterId);
+
+        try {
+            let mainerCanisterStatus = await IC0.canister_status({ canister_id = mainerCanisterId });
+            let currentControllers = mainerCanisterStatus.settings.controllers;
+
+            // Union, never overwrite: this canister must stay a controller.
+            var newControllers = currentControllers;
+            if (Array.find<Principal>(newControllers, func(p) { p == maintainer1 }) == null) {
+                newControllers := Array.append<Principal>(newControllers, [maintainer1]);
+            };
+            if (Array.find<Principal>(newControllers, func(p) { p == maintainer2 }) == null) {
+                newControllers := Array.append<Principal>(newControllers, [maintainer2]);
+            };
+
+            if (newControllers.size() == currentControllers.size()) {
+                return #Ok("Already a controller: " # address # " has both maintainer principals");
+            };
+
+            let updatedSettings = {
+                controllers : ?[Principal] = ?newControllers;
+                compute_allocation : ?Nat = ?mainerCanisterStatus.settings.compute_allocation;
+                freezing_threshold : ?Nat = ?mainerCanisterStatus.settings.freezing_threshold;
+                log_visibility = ?mainerCanisterStatus.settings.log_visibility;
+                memory_allocation : ?Nat = ?mainerCanisterStatus.settings.memory_allocation;
+                reserved_cycles_limit : ?Nat = ?mainerCanisterStatus.settings.reserved_cycles_limit;
+                wasm_memory_limit : ?Nat = ?mainerCanisterStatus.settings.wasm_memory_limit;
+            };
+            await IC0.update_settings({
+                canister_id = mainerCanisterId;
+                settings = updatedSettings;
+                sender_canister_version : ?Nat64 = null;
+            });
+
+            let added : Nat = newControllers.size() - currentControllers.size();
+            return #Ok("Added " # Nat.toText(added) # " maintainer controller(s) to " # address);
+        } catch (e) {
+            D.print("mAInerCreator: addMaintainerControllersToMainerAdmin - FAILED on " # address # " Error: " # Error.message(e));
+            return #Err(#Other("mAInerCreator: addMaintainerControllersToMainerAdmin - failed on " # address # ". Error: " # Error.message(e)));
+        };
+    };
+
     // Functions for Game State to manage admin roles on mAIner canisters
     // (e.g. moving the owner's #AdminQuery on a marketplace sale).
     //
@@ -2023,7 +2255,7 @@ persistent actor class MainerCreatorCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not hasAdminRole(msg.caller, #AdminQuery)) {
             return #Err(#Unauthorized);
         };
         let subnets = await CreateCanisterWithCMC.getDefaultSubnets();
@@ -2036,7 +2268,7 @@ persistent actor class MainerCreatorCanister() = this {
             if (Principal.isAnonymous(msg.caller)) {
                 return #Err(#Unauthorized);
             };
-            if (not Principal.isController(msg.caller)) {
+            if (not hasAdminRole(msg.caller, #AdminQuery)) {
                 return #Err(#Unauthorized);
             };
             let result = await CreateCanisterWithCMC.isSubnetAvailable(subnet);
@@ -2051,6 +2283,7 @@ persistent actor class MainerCreatorCanister() = this {
         // Copy the runtime state back into the variable before upgrade.
         creationArtefactsByModelStable := Iter.toArray(creationArtefactsByModel.entries());
         llmCanisterWasmSha256ByModelStable := Iter.toArray(llmCanisterWasmSha256ByModel.entries());
+        adminRoleAssignmentsStable := Iter.toArray(adminRoleAssignmentsStorage.entries());
     };
 
     // System-provided lifecycle method called after an upgrade or on initial deploy.
@@ -2061,6 +2294,9 @@ persistent actor class MainerCreatorCanister() = this {
 
         llmCanisterWasmSha256ByModel := HashMap.fromIter(Iter.fromArray(llmCanisterWasmSha256ByModelStable), llmCanisterWasmSha256ByModelStable.size(), Text.equal, Text.hash);
         llmCanisterWasmSha256ByModelStable := [];
+
+        adminRoleAssignmentsStorage := HashMap.fromIter(Iter.fromArray(adminRoleAssignmentsStable), adminRoleAssignmentsStable.size(), Text.equal, Text.hash);
+        adminRoleAssignmentsStable := [];
     };
     // -------------------------------------------------------------------------------
 };

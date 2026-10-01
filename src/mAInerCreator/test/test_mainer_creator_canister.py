@@ -801,3 +801,267 @@ def test__isSubnetAvailableAdmin_as_controller(network: str) -> None:
     )
     # Should return record with isAvailable and reason
     assert "isAvailable" in response or "Ok" in response
+
+
+# =============================================================================
+# Admin RBAC
+#
+# Needed post-SNS, when the isController path is only available to SNS root.
+# These tests run in file order and depend on each other:
+#   cleanup -> empty -> assign -> get -> upsert -> second principal -> revoke -> empty
+# =============================================================================
+
+RBAC_PRINCIPAL = "aaaaa-aa"
+RBAC_PRINCIPAL_2 = "rrkah-fqaaa-aaaaa-aaaaq-cai"
+
+
+def test__assignAdminRole_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test assignAdminRole - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="assignAdminRole",
+        canister_argument=f'(record {{ "principal" = "{RBAC_PRINCIPAL}"; role = variant {{ AdminQuery }}; note = "test" }})',
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__revokeAdminRole_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test revokeAdminRole - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="revokeAdminRole",
+        canister_argument=f'("{RBAC_PRINCIPAL}")',
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__getAdminRoles_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test getAdminRoles - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__rbac_setup_cleanup(network: str) -> None:
+    """Setup: clean up any admin roles left by a previous run."""
+    for principal in (RBAC_PRINCIPAL, RBAC_PRINCIPAL_2):
+        response = call_canister_api(
+            dfx_json_path=DFX_JSON_PATH,
+            canister_name=CANISTER_NAME,
+            canister_method="revokeAdminRole",
+            canister_argument=f'("{principal}")',
+            network=network,
+        )
+        # Accept either Ok (role revoked) or Err (role not found)
+        assert response in [
+            f'(variant {{ Ok = "Admin role revoked for principal: {principal}" }})',
+            f'(variant {{ Err = variant {{ Other = "No admin role found for principal: {principal}" }} }})',
+        ]
+
+
+def test__getAdminRoles_empty(network: str) -> None:
+    """Test getAdminRoles - no roles assigned yet."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    expected_response = "(variant { Ok = vec {} })"
+    assert response == expected_response
+
+
+def test__assignAdminRole_AdminQuery(network: str) -> None:
+    """Test assignAdminRole - assigns the AdminQuery role."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="assignAdminRole",
+        canister_argument=f'(record {{ "principal" = "{RBAC_PRINCIPAL}"; role = variant {{ AdminQuery }}; note = "Test admin query role" }})',
+        network=network,
+    )
+    assert response.startswith("(variant { Ok = record {")
+    assert f'"principal" = "{RBAC_PRINCIPAL}"' in response
+    assert "role = variant { AdminQuery }" in response
+
+
+def test__getAdminRoles_after_assign(network: str) -> None:
+    """Test getAdminRoles - the assignment is recorded with its full audit trail."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    assert response.startswith("(variant { Ok = vec {")
+    assert RBAC_PRINCIPAL in response
+    assert "role = variant { AdminQuery }" in response
+    assert 'note = "Test admin query role"' in response
+    assert "assignedBy =" in response
+    assert "assignedAt =" in response
+
+
+def test__assignAdminRole_AdminUpdate_upsert(network: str) -> None:
+    """Test assignAdminRole - re-assigning the same principal overwrites its role."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="assignAdminRole",
+        canister_argument=f'(record {{ "principal" = "{RBAC_PRINCIPAL}"; role = variant {{ AdminUpdate }}; note = "Upgraded to admin update" }})',
+        network=network,
+    )
+    assert response.startswith("(variant { Ok = record {")
+    assert "role = variant { AdminUpdate }" in response
+
+
+def test__getAdminRoles_after_update(network: str) -> None:
+    """Test getAdminRoles - the upsert replaced the role, it did not duplicate it."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    assert "role = variant { AdminUpdate }" in response
+    assert 'note = "Upgraded to admin update"' in response
+    assert "AdminQuery" not in response
+
+
+def test__assignAdminRole_second_principal(network: str) -> None:
+    """Test assignAdminRole - a second principal can hold a different role."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="assignAdminRole",
+        canister_argument=f'(record {{ "principal" = "{RBAC_PRINCIPAL_2}"; role = variant {{ AdminQuery }}; note = "Second principal" }})',
+        network=network,
+    )
+    assert response.startswith("(variant { Ok = record {")
+    assert f'"principal" = "{RBAC_PRINCIPAL_2}"' in response
+
+
+def test__getAdminRoles_multiple_principals(network: str) -> None:
+    """Test getAdminRoles - both principals with their own roles."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    assert RBAC_PRINCIPAL in response
+    assert RBAC_PRINCIPAL_2 in response
+    assert "role = variant { AdminUpdate }" in response
+    assert "role = variant { AdminQuery }" in response
+
+
+def test__revokeAdminRole_second_principal(network: str) -> None:
+    """Test revokeAdminRole - removes the second principal."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="revokeAdminRole",
+        canister_argument=f'("{RBAC_PRINCIPAL_2}")',
+        network=network,
+    )
+    expected_response = f'(variant {{ Ok = "Admin role revoked for principal: {RBAC_PRINCIPAL_2}" }})'
+    assert response == expected_response
+
+
+def test__revokeAdminRole(network: str) -> None:
+    """Test revokeAdminRole - removes the first principal."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="revokeAdminRole",
+        canister_argument=f'("{RBAC_PRINCIPAL}")',
+        network=network,
+    )
+    expected_response = f'(variant {{ Ok = "Admin role revoked for principal: {RBAC_PRINCIPAL}" }})'
+    assert response == expected_response
+
+
+def test__revokeAdminRole_not_found(network: str) -> None:
+    """Test revokeAdminRole - returns an error for a principal with no role."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="revokeAdminRole",
+        canister_argument='("non-existent-principal")',
+        network=network,
+    )
+    expected_response = '(variant { Err = variant { Other = "No admin role found for principal: non-existent-principal" } })'
+    assert response == expected_response
+
+
+def test__getAdminRoles_after_revoke(network: str) -> None:
+    """Test getAdminRoles - back to empty, no leaks."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getAdminRoles",
+        canister_argument="()",
+        network=network,
+    )
+    expected_response = "(variant { Ok = vec {} })"
+    assert response == expected_response
+
+
+# =============================================================================
+# addMaintainerControllersToMainerAdmin
+#
+# The way back in to a ShareAgent, whose sole controller is this canister.
+# =============================================================================
+
+
+def test__addMaintainerControllersToMainerAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test addMaintainerControllersToMainerAdmin - anonymous caller is rejected.
+
+    Proves the gate fires before any management call, so it cannot be probed
+    unauthenticated.
+    """
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="addMaintainerControllersToMainerAdmin",
+        canister_argument='(principal "aaaaa-aa")',
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__addMaintainerControllersToMainerAdmin_as_controller_not_our_canister(network: str) -> None:
+    """Test addMaintainerControllersToMainerAdmin - controller passes the gate.
+
+    Called against a canister this one does not control, so it must fail at the
+    management layer, NOT at the gate. The absence of Unauthorized is the assertion
+    that matters: it proves a controller got through and only update_settings refused.
+    Also proves the try/catch covers the await - a bad id returns #Err rather than
+    trapping.
+    """
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="addMaintainerControllersToMainerAdmin",
+        canister_argument='(principal "rrkah-fqaaa-aaaaa-aaaaq-cai")',
+        network=network,
+    )
+    assert response.startswith("(variant { Err")
+    assert "Unauthorized" not in response
+    assert "Other" in response

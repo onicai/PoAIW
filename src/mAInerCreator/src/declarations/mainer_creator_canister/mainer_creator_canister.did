@@ -112,9 +112,13 @@ type MainerCreatorCanister =
    addControllerToMainerCanister: (addControllerInput:
     AddControllerToMainerCanisterInput) ->
     (AddControllerToMainerCanisterResult);
+   addMaintainerControllersToMainerAdmin: (mainerCanisterId: principal) ->
+    (TextResult);
    addModelCreationArtefactsEntry: (addModelCreationArtefactsEntryInput:
     AddModelCreationArtefactsEntry) -> (InsertArtefactsResult);
    amiController: () -> (AuthRecordResult) query;
+   assignAdminRole: (input: AssignAdminRoleInputRecord) ->
+    (AdminRoleAssignmentResult);
    assignAdminRoleOnMainerCanister: (assignRoleInput:
     AssignAdminRoleOnMainerCanisterInput) -> (AdminRoleAssignmentResult);
    createCanister: (configurationInput: CanisterCreationConfiguration) ->
@@ -125,6 +129,7 @@ type MainerCreatorCanister =
     FinishUploadMainerLlmInput) -> (FileUploadResult);
    finish_upload_mainer_llm_canister_wasm: (selectedModel:
     SelectableMainerLLMs) -> (StatusCodeRecordResult);
+   getAdminRoles: () -> (AdminRoleAssignmentsResult) query;
    getCyclesToSendToGameStateAdmin: () -> (nat) query;
    getCyclesTransactionsAdmin: () -> (CyclesTransactionsResult) query;
    getDefaultSubnetsAdmin: () ->
@@ -146,6 +151,7 @@ type MainerCreatorCanister =
    removeControllerFromMainerCanister: (removeControllerInput:
     RemoveControllerFromMainerCanisterInput) ->
     (RemoveControllerFromMainerCanisterResult);
+   revokeAdminRole: ("principal": text) -> (TextResult);
    revokeAdminRoleOnMainerCanister: (revokeRoleInput:
     RevokeAdminRoleOnMainerCanisterInput) -> (TextResult);
    sendCyclesToGameStateCanister: () -> (AddCyclesResult);
@@ -275,6 +281,12 @@ type AssignAdminRoleOnMainerCanisterInput =
    "principal": text;
    role: AdminRole;
  };
+type AssignAdminRoleInputRecord = 
+ record {
+   note: text;
+   "principal": text;
+   role: AdminRole;
+ };
 type ApiError = 
  variant {
    FailedOperation;
@@ -284,6 +296,11 @@ type ApiError =
    StatusCode: StatusCode;
    Unauthorized;
    ZeroAddress;
+ };
+type AdminRoleAssignmentsResult = 
+ variant {
+   Err: ApiError;
+   Ok: vec AdminRoleAssignment;
  };
 type AdminRoleAssignmentResult = 
  variant {

@@ -72,6 +72,7 @@ export const idlFactory = ({ IDL }) => {
     'Ok' : AddControllerToMainerCanisterRecord,
     'Err' : ApiError,
   });
+  const TextResult = IDL.Variant({ 'Ok' : IDL.Text, 'Err' : ApiError });
   const ModelCreationArtefacts = IDL.Record({
     'canisterWasm' : IDL.Vec(IDL.Vec(IDL.Nat8)),
     'modelFileSha256' : IDL.Text,
@@ -91,11 +92,10 @@ export const idlFactory = ({ IDL }) => {
     'AdminQuery' : IDL.Null,
     'AdminUpdate' : IDL.Null,
   });
-  const AssignAdminRoleOnMainerCanisterInput = IDL.Record({
+  const AssignAdminRoleInputRecord = IDL.Record({
     'principal' : IDL.Text,
     'note' : IDL.Text,
     'role' : AdminRole,
-    'mainerEntry' : OfficialMainerAgentCanister,
   });
   const AdminRoleAssignment = IDL.Record({
     'principal' : IDL.Text,
@@ -107,6 +107,12 @@ export const idlFactory = ({ IDL }) => {
   const AdminRoleAssignmentResult = IDL.Variant({
     'Ok' : AdminRoleAssignment,
     'Err' : ApiError,
+  });
+  const AssignAdminRoleOnMainerCanisterInput = IDL.Record({
+    'principal' : IDL.Text,
+    'note' : IDL.Text,
+    'role' : AdminRole,
+    'mainerEntry' : OfficialMainerAgentCanister,
   });
   const CanisterCreationConfiguration = IDL.Record({
     'associatedCanisterSubnet' : IDL.Text,
@@ -142,6 +148,10 @@ export const idlFactory = ({ IDL }) => {
   const UploadResult = IDL.Record({ 'creationResult' : IDL.Text });
   const FileUploadResult = IDL.Variant({
     'Ok' : UploadResult,
+    'Err' : ApiError,
+  });
+  const AdminRoleAssignmentsResult = IDL.Variant({
+    'Ok' : IDL.Vec(AdminRoleAssignment),
     'Err' : ApiError,
   });
   const CyclesTransaction = IDL.Record({
@@ -192,7 +202,6 @@ export const idlFactory = ({ IDL }) => {
     'principal' : IDL.Text,
     'mainerEntry' : OfficialMainerAgentCanister,
   });
-  const TextResult = IDL.Variant({ 'Ok' : IDL.Text, 'Err' : ApiError });
   const AddCyclesRecord = IDL.Record({
     'added' : IDL.Bool,
     'amount' : IDL.Nat,
@@ -227,12 +236,22 @@ export const idlFactory = ({ IDL }) => {
         [AddControllerToMainerCanisterResult],
         [],
       ),
+    'addMaintainerControllersToMainerAdmin' : IDL.Func(
+        [IDL.Principal],
+        [TextResult],
+        [],
+      ),
     'addModelCreationArtefactsEntry' : IDL.Func(
         [AddModelCreationArtefactsEntry],
         [InsertArtefactsResult],
         [],
       ),
     'amiController' : IDL.Func([], [AuthRecordResult], ['query']),
+    'assignAdminRole' : IDL.Func(
+        [AssignAdminRoleInputRecord],
+        [AdminRoleAssignmentResult],
+        [],
+      ),
     'assignAdminRoleOnMainerCanister' : IDL.Func(
         [AssignAdminRoleOnMainerCanisterInput],
         [AdminRoleAssignmentResult],
@@ -258,6 +277,7 @@ export const idlFactory = ({ IDL }) => {
         [StatusCodeRecordResult],
         [],
       ),
+    'getAdminRoles' : IDL.Func([], [AdminRoleAssignmentsResult], ['query']),
     'getCyclesToSendToGameStateAdmin' : IDL.Func([], [IDL.Nat], ['query']),
     'getCyclesTransactionsAdmin' : IDL.Func(
         [],
@@ -298,6 +318,7 @@ export const idlFactory = ({ IDL }) => {
         [RemoveControllerFromMainerCanisterResult],
         [],
       ),
+    'revokeAdminRole' : IDL.Func([IDL.Text], [TextResult], []),
     'revokeAdminRoleOnMainerCanister' : IDL.Func(
         [RevokeAdminRoleOnMainerCanisterInput],
         [TextResult],

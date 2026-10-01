@@ -32,6 +32,8 @@ export interface AdminRoleAssignment {
 }
 export type AdminRoleAssignmentResult = { 'Ok' : AdminRoleAssignment } |
   { 'Err' : ApiError };
+export type AdminRoleAssignmentsResult = { 'Ok' : Array<AdminRoleAssignment> } |
+  { 'Err' : ApiError };
 export type ApiError = { 'FailedOperation' : null } |
   { 'InvalidId' : null } |
   { 'ZeroAddress' : null } |
@@ -39,6 +41,11 @@ export type ApiError = { 'FailedOperation' : null } |
   { 'StatusCode' : StatusCode } |
   { 'Other' : string } |
   { 'InsuffientCycles' : bigint };
+export interface AssignAdminRoleInputRecord {
+  'principal' : string,
+  'note' : string,
+  'role' : AdminRole,
+}
 export interface AssignAdminRoleOnMainerCanisterInput {
   'principal' : string,
   'note' : string,
@@ -117,11 +124,19 @@ export interface MainerCreatorCanister {
     [AddControllerToMainerCanisterInput],
     AddControllerToMainerCanisterResult
   >,
+  'addMaintainerControllersToMainerAdmin' : ActorMethod<
+    [Principal],
+    TextResult
+  >,
   'addModelCreationArtefactsEntry' : ActorMethod<
     [AddModelCreationArtefactsEntry],
     InsertArtefactsResult
   >,
   'amiController' : ActorMethod<[], AuthRecordResult>,
+  'assignAdminRole' : ActorMethod<
+    [AssignAdminRoleInputRecord],
+    AdminRoleAssignmentResult
+  >,
   'assignAdminRoleOnMainerCanister' : ActorMethod<
     [AssignAdminRoleOnMainerCanisterInput],
     AdminRoleAssignmentResult
@@ -142,6 +157,7 @@ export interface MainerCreatorCanister {
     [SelectableMainerLLMs],
     StatusCodeRecordResult
   >,
+  'getAdminRoles' : ActorMethod<[], AdminRoleAssignmentsResult>,
   'getCyclesToSendToGameStateAdmin' : ActorMethod<[], bigint>,
   'getCyclesTransactionsAdmin' : ActorMethod<[], CyclesTransactionsResult>,
   'getDefaultSubnetsAdmin' : ActorMethod<
@@ -166,6 +182,7 @@ export interface MainerCreatorCanister {
     [RemoveControllerFromMainerCanisterInput],
     RemoveControllerFromMainerCanisterResult
   >,
+  'revokeAdminRole' : ActorMethod<[string], TextResult>,
   'revokeAdminRoleOnMainerCanister' : ActorMethod<
     [RevokeAdminRoleOnMainerCanisterInput],
     TextResult
