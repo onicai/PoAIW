@@ -4777,6 +4777,151 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
+    // Payment blocks being redeemed right now. A redeem reserves its block before its first
+    // await and releases it in a finally, so concurrent calls can't redeem one block twice.
+    // ICP and FUNNAI block ids come from different ledgers, so they have separate sets.
+    // Transient: GameState is stopped before every upgrade, so no redeem is in flight then.
+    transient var inFlightIcpBlocks : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
+    transient var inFlightFunnaiBlocks : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
+
+    private func reserveBlock(inFlight : HashMap.HashMap<Text, ()>, alreadyRedeemed : Bool, transactionBlock : Nat64) : Bool {
+        let key = Nat64.toText(transactionBlock);
+        if (alreadyRedeemed or inFlight.get(key) != null) {
+            return false;
+        };
+        inFlight.put(key, ());
+        return true;
+    };
+
+    private func reserveIcpBlock(transactionBlock : Nat64) : Bool {
+        reserveBlock(inFlightIcpBlocks, checkExistingTransactionBlock(transactionBlock), transactionBlock);
+    };
+
+    private func releaseIcpBlock(transactionBlock : Nat64) {
+        inFlightIcpBlocks.delete(Nat64.toText(transactionBlock));
+    };
+
+    private func reserveFunnaiBlock(transactionBlock : Nat64) : Bool {
+        reserveBlock(inFlightFunnaiBlocks, checkExistingFunnaiTransactionBlock(transactionBlock), transactionBlock);
+    };
+
+    private func releaseFunnaiBlock(transactionBlock : Nat64) {
+        inFlightFunnaiBlocks.delete(Nat64.toText(transactionBlock));
+    };
+
+    // Paid top-ups whose delivery is pending or failed, keyed by topUpDeliveryKey
+    var topUpDeliveriesStorageStable : [(Text, Types.TopUpDelivery)] = [];
+    transient var topUpDeliveriesStorage : HashMap.HashMap<Text, Types.TopUpDelivery> = HashMap.HashMap(0, Text.equal, Text.hash);
+
+    private func topUpDeliveryKey(paymentLedger : Types.PaymentLedger, paymentTransactionBlockId : Nat64) : Text {
+        debug_show(paymentLedger) # ":" # Nat64.toText(paymentTransactionBlockId);
+    };
+
+    // Sends cycles to a mAIner via its addCycles endpoint. A frozen mAIner can't run addCycles,
+    // so on failure it is first unfrozen with IC0.deposit_cycles, then sent the remainder.
+    private func deliverCyclesToMainer(mainerAddress : Text, cycles : Nat) : async Types.AddCyclesResult {
+        try {
+            let Mainer_Actor : Types.MainerAgentCtrlbCanister = actor (mainerAddress);
+            var addCyclesResponse : Types.AddCyclesResult = #Err(#Other("addCycles call didn't work"));
+            try {
+                Cycles.add<system>(cycles);
+                addCyclesResponse := await Mainer_Actor.addCycles();
+            } catch (e) {
+                D.print("GameState: deliverCyclesToMainer - Failed to call addCycles on mAIner: " # mainerAddress # " " # Error.message(e));
+            };
+            switch (addCyclesResponse) {
+                case (#Ok(_)) { return addCyclesResponse; };
+                case (#Err(error)) {
+                    D.print("GameState: deliverCyclesToMainer - addCycles error, unfreezing mAIner first: " # debug_show(error));
+                    let cyclesToUnfreezeMainer = Nat.min(cycles, 100 * Constants.CYCLES_BILLION);
+                    Cycles.add<system>(cyclesToUnfreezeMainer);
+                    await IC0.deposit_cycles({ canister_id = Principal.fromText(mainerAddress) });
+                    if (cycles > cyclesToUnfreezeMainer) {
+                        Cycles.add<system>(cycles - cyclesToUnfreezeMainer);
+                        return await Mainer_Actor.addCycles();
+                    };
+                    return #Ok({ added = true; amount = cyclesToUnfreezeMainer });
+                };
+            };
+        } catch (e) {
+            D.print("GameState: deliverCyclesToMainer - Failed to credit cycles to mAIner: " # mainerAddress # " " # Error.message(e));
+            return #Err(#Other("Failed to credit cycles to mAIner " # mainerAddress # ": " # Error.message(e)));
+        };
+    };
+
+    // Redeems the payment block before delivering, so a failed delivery can't be retried through
+    // handleIncomingFunds, which would pay out the ICP again. A failed delivery stays in
+    // topUpDeliveriesStorage, for retryTopUpDeliveryAdmin.
+    private func redeemAndDeliverMainerTopUp(paymentLedger : Types.PaymentLedger, transactionEntry : Types.RedeemedTransactionBlock, mainerAddress : Text, cycles : Nat) : async Types.AddCyclesResult {
+        let redeemed = switch (paymentLedger) {
+            case (#ICP) { putRedeemedTransactionBlock(transactionEntry) };
+            case (#FUNNAI) { putRedeemedFunnaiTransactionBlock(transactionEntry) };
+        };
+        if (not redeemed) {
+            D.print("GameState: redeemAndDeliverMainerTopUp - ERROR: block was already redeemed despite its reservation: " # debug_show(transactionEntry));
+            return #Err(#Other("Already redeemed this transaction block"));
+        };
+        let now = Nat64.fromNat(Int.abs(Time.now()));
+        let delivery : Types.TopUpDelivery = {
+            paymentLedger;
+            paymentTransactionBlockId = transactionEntry.paymentTransactionBlockId;
+            target = #Mainer(mainerAddress);
+            cyclesOwed = cycles;
+            createdAt = now;
+            updatedAt = now;
+            status = #Pending;
+        };
+        let key = topUpDeliveryKey(paymentLedger, transactionEntry.paymentTransactionBlockId);
+        topUpDeliveriesStorage.put(key, delivery);
+        let result = await deliverCyclesToMainer(mainerAddress, cycles);
+        recordTopUpDeliveryResult(key, delivery, result);
+        return result;
+    };
+
+    private func recordTopUpDeliveryResult(key : Text, delivery : Types.TopUpDelivery, result : Types.AddCyclesResult) {
+        switch (result) {
+            case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
+            case (#Err(error)) {
+                D.print("GameState: recordTopUpDeliveryResult - delivery failed, kept for retry: " # key # " " # debug_show(error));
+                topUpDeliveriesStorage.put(key, { delivery with updatedAt = Nat64.fromNat(Int.abs(Time.now())); status = #Failed(debug_show(error)) });
+            };
+        };
+    };
+
+    public query (msg) func getTopUpDeliveriesAdmin() : async Types.TopUpDeliveriesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(Iter.toArray(topUpDeliveriesStorage.vals()));
+    };
+
+    // Delivers the cycles owed for a paid top-up whose delivery is pending or failed, without
+    // handling the payment again. A #Pending entry may have been delivered by a call whose
+    // response was lost (e.g. an upgrade while it was in flight): check the mAIner first.
+    public shared (msg) func retryTopUpDeliveryAdmin(retryInput : Types.RetryTopUpDeliveryInput) : async Types.AddCyclesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let key = topUpDeliveryKey(retryInput.paymentLedger, retryInput.paymentTransactionBlockId);
+        // Removed before the await, so a concurrent retry finds nothing to deliver
+        switch (topUpDeliveriesStorage.remove(key)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?delivery) {
+                let result = switch (delivery.target) {
+                    case (#Mainer(mainerAddress)) { await deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
+                };
+                recordTopUpDeliveryResult(key, delivery, result);
+                return result;
+            };
+        };
+    };
+
     // Payment memo to specify in transaction to Protocol
     let MEMO_PAYMENT : Nat64 = 173;
 
@@ -4784,6 +4929,44 @@ persistent actor class GameStateCanister() = this {
     // as MEMO_PAYMENT, prefixed onto the target canister's principal bytes:
     //   icrc1_memo = [MEMO_PAYMENT_MARKER] ++ Principal.toBlob(target_mainer)
     let MEMO_PAYMENT_MARKER : Nat8 = 0xAD;
+
+    // The target a memo binds its payment to. null when there is no binding: no memo, the legacy
+    // 1-byte [MEMO_PAYMENT_MARKER] memo, or a memo of another format.
+    private func boundMemoTarget(memo : ?Blob) : ?Principal {
+        switch (memo) {
+            case (null) { return null; };
+            case (?memoBlob) {
+                let memoBytes = Blob.toArray(memoBlob);
+                if (memoBytes.size() < 2 or memoBytes[0] != MEMO_PAYMENT_MARKER) {
+                    return null;
+                };
+                return ?Principal.fromBlob(Blob.fromArray(Array.subArray<Nat8>(memoBytes, 1, memoBytes.size() - 1 : Nat)));
+            };
+        };
+    };
+
+    // A memo bound to another target than `target` is always rejected, so a payment made for one
+    // canister can't be redeemed for another one. target is null for a mAIner creation, which has
+    // no target canister yet. requireBoundMemo also rejects a payment without a binding.
+    private func checkBoundMemo(memo : ?Blob, target : ?Principal, targetLabel : Text, requireBoundMemo : Bool, blockIdText : Text) : ?Types.ApiError {
+        switch (boundMemoTarget(memo), target) {
+            case (null, _) {
+                if (requireBoundMemo) {
+                    return ?#Other("Memo of payment block " # blockIdText # " is missing or invalid for " # targetLabel);
+                };
+                return null;
+            };
+            case (?memoTarget, ?expectedTarget) {
+                if (Principal.equal(memoTarget, expectedTarget)) {
+                    return null;
+                };
+                return ?#Other("Memo of payment block " # blockIdText # " doesn't bind to " # targetLabel);
+            };
+            case (?memoTarget, null) {
+                return ?#Other("Memo of payment block " # blockIdText # " binds it to " # Principal.toText(memoTarget) # ", so it can't pay for " # targetLabel);
+            };
+        };
+    };
     transient let PROTOCOL_PRINCIPAL_BLOB : Blob = Principal.toLedgerAccount(Principal.fromActor(this), null);
     let TEAM_WALLET_ICP_NATIVE_ACCOUNT_IDENTIFIER : Text = "5d9bb4f164022de0933d3b45eaf33f1902e9578a2f330a1301d531c42bebf783";
     let TEAM_WALLET_ADDRESS : Blob = "\5D\9B\B4\F1\64\02\2D\E0\93\3D\3B\45\EA\F3\3F\19\02\E9\57\8A\2F\33\0A\13\01\D5\31\C4\2B\EB\F7\83";
@@ -5254,13 +5437,21 @@ persistent actor class GameStateCanister() = this {
                         D.print("GameState: verifyIncomingPayment - PROTOCOL_PRINCIPAL_BLOB: "# debug_show(PROTOCOL_PRINCIPAL_BLOB));
                         D.print("GameState: verifyIncomingPayment - toLedgerAccount: "# debug_show(Principal.toLedgerAccount(Principal.fromActor(this), null)));
                         if (Blob.notEqual(transferDetails.to, PROTOCOL_PRINCIPAL_BLOB)) {
-                            return #Err(#Other("Transaction didn't go to Protocol's address")); 
+                            return #Err(#Other("Transaction didn't go to Protocol's address"));
+                        };
+                        let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
+                        if (transferDetails.spender != null) {
+                            return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: verifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
                         switch (transactionEntry.redeemedFor) {
                             case (#MainerCreation(mainerAgentCanisterType)) {
                                 D.print("GameState: verifyIncomingPayment - #MainerCreation mainerAgentCanisterType: "# debug_show(mainerAgentCanisterType));
+                                switch (checkBoundMemo(retrievedTransaction.icrc1_memo, null, "a mAIner creation", false, blockIdText)) {
+                                    case (?error) { return #Err(error); };
+                                    case (null) {};
+                                };
                                 let E8S_PER_ICP_WITH_BUFFER : Nat64 = 90_000_000; // 10^8 e8s per ICP
                                 switch (mainerAgentCanisterType) {
                                     case (#Own) {
@@ -5282,29 +5473,11 @@ persistent actor class GameStateCanister() = this {
                             };
                             case (#MainerTopUp(targetAddress)) {
                                 D.print("GameState: verifyIncomingPayment - #MainerTopUp targetAddress: " # targetAddress);
-                                if (requireBoundMemo) {
-                                    let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
-                                    let memoBlob = switch (retrievedTransaction.icrc1_memo) {
-                                        case (?b) { b };
-                                        case (null) {
-                                            return #Err(#Other("Memo of payment block " # blockIdText # " is missing or invalid for target mAIner " # targetAddress));
-                                        };
-                                    };
-                                    let memoBytes = Blob.toArray(memoBlob);
-                                    if (memoBytes.size() < 2 or memoBytes[0] != MEMO_PAYMENT_MARKER) {
-                                        return #Err(#Other("Memo of payment block " # blockIdText # " is missing or invalid for target mAIner " # targetAddress));
-                                    };
-                                    let memoTargetBytes = Array.subArray<Nat8>(memoBytes, 1, memoBytes.size() - 1 : Nat);
-                                    let memoTarget = Principal.fromBlob(Blob.fromArray(memoTargetBytes));
-                                    let expectedTarget = Principal.fromText(targetAddress);
-                                    if (not Principal.equal(memoTarget, expectedTarget)) {
-                                        return #Err(#Other("Memo of payment block " # blockIdText # " doesn't bind to target mAIner " # targetAddress));
-                                    };
-                                } else {
-                                    // PHASE 1: gated endpoint dual-accepts legacy memos. Log so we can
-                                    // monitor adoption of the new bound format and flip this branch to
-                                    // strict in Phase 2.
-                                    D.print("GameState: verifyIncomingPayment - #MainerTopUp legacy memo accepted (Phase 1 dual-accept)");
+                                // PHASE 1: the gated endpoint (requireBoundMemo = false) still accepts legacy
+                                // memos, but never a memo bound to another target. Flip to strict in Phase 2.
+                                switch (checkBoundMemo(retrievedTransaction.icrc1_memo, ?Principal.fromText(targetAddress), "target mAIner " # targetAddress, requireBoundMemo, blockIdText)) {
+                                    case (?error) { return #Err(error); };
+                                    case (null) {};
                                 };
                             };
                             case (_) { return #Err(#Other("Unsupported")); }
@@ -5364,13 +5537,21 @@ persistent actor class GameStateCanister() = this {
                         D.print("GameState: whitelistVerifyIncomingPayment - PROTOCOL_PRINCIPAL_BLOB: "# debug_show(PROTOCOL_PRINCIPAL_BLOB));
                         D.print("GameState: whitelistVerifyIncomingPayment - toLedgerAccount: "# debug_show(Principal.toLedgerAccount(Principal.fromActor(this), null)));
                         if (Blob.notEqual(transferDetails.to, PROTOCOL_PRINCIPAL_BLOB)) {
-                            return #Err(#Other("Transaction didn't go to Protocol's address")); 
+                            return #Err(#Other("Transaction didn't go to Protocol's address"));
+                        };
+                        let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
+                        if (transferDetails.spender != null) {
+                            return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: whitelistVerifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
                         switch (transactionEntry.redeemedFor) {
                             case (#MainerCreation(mainerAgentCanisterType)) {
                                 D.print("GameState: whitelistVerifyIncomingPayment - #MainerCreation mainerAgentCanisterType: "# debug_show(mainerAgentCanisterType));
+                                switch (checkBoundMemo(retrievedTransaction.icrc1_memo, null, "a mAIner creation", false, blockIdText)) {
+                                    case (?error) { return #Err(error); };
+                                    case (null) {};
+                                };
                                 let E8S_PER_ICP_WITH_BUFFER : Nat64 = 90_000_000; // 10^8 e8s per ICP
                                 switch (mainerAgentCanisterType) {
                                     case (#Own) {
@@ -5439,6 +5620,10 @@ persistent actor class GameStateCanister() = this {
             case (?burnOperation) {
                 D.print("GameState: verifyIncomingFunnaiPayment - burnOperation: "# debug_show(burnOperation));
                 D.print("GameState: verifyIncomingFunnaiPayment - burnOperation.from: "# debug_show(burnOperation.from));
+                // Only the burner may redeem a burn, so nobody can redeem someone else's burn first
+                if (not Principal.equal(burnOperation.from.owner, transactionEntry.redeemedBy)) {
+                    return #Err(#Other("Burn block " # Nat64.toText(transactionEntry.paymentTransactionBlockId) # " was not made by the caller"));
+                };
                 D.print("GameState: verifyIncomingFunnaiPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
                 switch (transactionEntry.redeemedFor) {
                     case (#MainerTopUp(_)) {
@@ -5483,34 +5668,15 @@ persistent actor class GameStateCanister() = this {
         };
         switch (mainerConfig.mainerAgentCanisterType) {
             case (#Own) {
-                // Ensure this transaction block hasn't been redeemed yet (no double spending)
-                switch (checkExistingTransactionBlock(transactionToVerify)) {
-                    case (false) {
-                        // new transaction, continue
-                        // Check that not too many mAIners are being created
-                        if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
-                            return #Err(#Other("Limit of mAIners reached"));
-                        };
-                    };
-                    case (true) {
-                        // already redeem transaction
-                        return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
-                    };
+                // Check that not too many mAIners are being created
+                if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
+                    return #Err(#Other("Limit of mAIners reached"));
                 };
             };
             case (#ShareAgent) {
-                switch (checkExistingTransactionBlock(transactionToVerify)) {
-                    case (false) {
-                        // new transaction, continue
-                        // Check that not too many mAIners are being created
-                        if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
-                            return #Err(#Other("Limit of mAIners reached"));
-                        };
-                    };
-                    case (true) {
-                        // already redeem transaction
-                        return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
-                    };
+                // Check that not too many mAIners are being created
+                if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
+                    return #Err(#Other("Limit of mAIners reached"));
                 };
             };
             case (#ShareService) {
@@ -5522,146 +5688,161 @@ persistent actor class GameStateCanister() = this {
             case (_) { return #Err(#Other("Unsupported")); }
         };
 
-        D.print("GameState: createUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
-
-        // Verify user's payment for this agent via the TransactionBlockId
-        var verifiedPayment : Bool = false;
-        var amountPaid : Nat = 0;
-        let redeemedFor : Types.RedeemedForOptions = #MainerCreation(mainerConfig.mainerAgentCanisterType);
-        let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-        var continueForAdminWithoutPaymentVerification : Bool = false;
-        // Testing: comment out this switch statement for testing locally
-        switch (mainerConfig.mainerAgentCanisterType) {
-            case (#ShareService) {
-                // Skip payment verification in case of ShareService, which is created by an Admin (Controller)
-                if (not Principal.isController(msg.caller)) {
-                    return #Err(#Unauthorized);
-                };
-                verifiedPayment := true;
-            };
-            case (_) {
-                let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
-                    paymentTransactionBlockId : Nat64 = transactionToVerify;
-                    creationTimestamp : Nat64 = creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
-                    redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                    amount : Nat = amountPaid; // to be updated
-                };
-                D.print("GameState: createUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-
-                // requireBoundMemo = false: #MainerCreation has no target canister yet at payment time,
-                // so the binding doesn't apply. The check inside verifyIncomingPayment is gated on
-                // #MainerTopUp anyway.
-                let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
-                D.print("GameState: createUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
-                switch (verificationResponse) {
-                    case (#Ok(verificationResult)) {
-                        verifiedPayment := verificationResult.verified;
-                        amountPaid := verificationResult.amountPaid;
-                    };
-                    case (_) {
-                        // Outcomment this for testing without actual ICP payment
-                        if (Principal.isController(msg.caller)) {
-                            verifiedPayment := true; 
-                            amountPaid := 6 * Constants.CYCLES_TRILLION; // #own needs this much... TODO: amount is in ICP, not cycles
-                            continueForAdminWithoutPaymentVerification := true; // continue with creation
-                            D.print("GameState: createUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
-                        } else {
-                            return #Err(#Other("Payment verification failed")); 
-                        };
-                    };
-                };
-            };
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending).
+        // A ShareService is created by an admin without a payment.
+        let reservesBlock = switch (mainerConfig.mainerAgentCanisterType) {
+            case (#ShareService) { false };
+            case (_) { true };
         };
+        if (reservesBlock and not reserveIcpBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
+        };
+        try {
+            D.print("GameState: createUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
 
-        if (not verifiedPayment) {
-            return #Err(#Other("Payment couldn't be verified"));
-        }; // Testing: comment out this check for testing locally
-
-        var handleResponse : Types.HandleIncomingFundsResult = #Err(#FailedOperation);
-        switch (mainerConfig.mainerAgentCanisterType) {
-            case (#ShareService) {
-                // Skip handling of funds in case of ShareService, which is created by an Admin (Controller)
-                // We do need a value for cyclesForMainer, because it is used by the creation process
-                if (not Principal.isController(msg.caller)) {
-                    D.print("GameState: createUserMainerAgent - ERROR: Not a controller. Only controllers can create a ShareService.");
-                    return #Err(#Unauthorized);
+            // Verify user's payment for this agent via the TransactionBlockId
+            var verifiedPayment : Bool = false;
+            var amountPaid : Nat = 0;
+            let redeemedFor : Types.RedeemedForOptions = #MainerCreation(mainerConfig.mainerAgentCanisterType);
+            let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+            var continueForAdminWithoutPaymentVerification : Bool = false;
+            // Testing: comment out this switch statement for testing locally
+            switch (mainerConfig.mainerAgentCanisterType) {
+                case (#ShareService) {
+                    // Skip payment verification in case of ShareService, which is created by an Admin (Controller)
+                    if (not Principal.isController(msg.caller)) {
+                        return #Err(#Unauthorized);
+                    };
+                    verifiedPayment := true;
                 };
-                let cyclesForMainer = cyclesCreateMainerLlmTargetBalance  + costCreateMainerLlm + 
-                                      costCreateMcMainerLlm + costCreateMainerCtrl + 
-                                      cyclesCreateMainerMarginGs + cyclesCreatemMainerMarginMc + 1 * Constants.CYCLES_MILLION; // 1M for calculation buffer
-                handleResponse := #Ok({cyclesForMainer : Nat = cyclesForMainer; cyclesForProtocol : Nat = 0});
-            };
-            case (_) {
-                D.print("GameState: createUserMainerAgent - mainerConfig.mainerAgentCanisterType: "# debug_show(mainerConfig.mainerAgentCanisterType));
-                if (Principal.isController(msg.caller) and continueForAdminWithoutPaymentVerification) {
-                    D.print("GameState: createUserMainerAgent - continueForAdminWithoutPaymentVerification: true");
-                    handleResponse := #Ok({cyclesForMainer : Nat = amountPaid; cyclesForProtocol : Nat = 0});
-                } else {
-                    let transactionEntry : Types.RedeemedTransactionBlock = {
+                case (_) {
+                    let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
                         paymentTransactionBlockId : Nat64 = transactionToVerify;
                         creationTimestamp : Nat64 = creationTimestamp;
                         redeemedBy : Principal = msg.caller;
                         redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                        amount : Nat = amountPaid;
+                        amount : Nat = amountPaid; // to be updated
                     };
-                    handleResponse := await handleIncomingFunds(transactionEntry);
-                };
-            };
-        };
-        D.print("GameState: createUserMainerAgent - handleResponse: "# debug_show(handleResponse));
+                    D.print("GameState: createUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
 
-        switch (handleResponse) {
-            case (#Err(error)) {
-                return #Err(#FailedOperation);
-            };
-            case (#Ok(handleResult)) {
-                let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
-                let updatedMainerConfig : Types.MainerConfigurationInput = {
-                    mainerAgentCanisterType: Types.MainerAgentCanisterType = mainerConfig.mainerAgentCanisterType;
-                    selectedLLM : ?Types.SelectableMainerLLMs = mainerConfig.selectedLLM;
-                    cyclesForMainer : Nat = handleResult.cyclesForMainer; // to be used by the creation process
-                    subnetCtrl : Text = mainerSubnets.subnetCtrl; // the subnet where the mAIner Controller will be created
-                    subnetLlm : Text = mainerSubnets.subnetLlm; // the subnet where the mAIner LLM will be created
-                };
-                let canisterEntry : Types.OfficialMainerAgentCanister = {
-                    address : Text = ""; // To be assigned (when Controller canister is created)
-                    subnet : Text = ""; // To be assigned (when Controller canister is created)
-                    canisterType: Types.ProtocolCanisterType = #MainerAgent(mainerConfig.mainerAgentCanisterType);
-                    creationTimestamp : Nat64 = creationTimestamp;
-                    createdBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
-                    ownedBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
-                    status : Types.CanisterStatus = #Paid;
-                    mainerConfig : Types.MainerConfigurationInput = updatedMainerConfig;
-                };
-                let newTransactionEntry : Types.RedeemedTransactionBlock = {
-                    paymentTransactionBlockId : Nat64 = transactionToVerify;
-                    creationTimestamp : Nat64 = canisterEntry.creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
-                    redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                    amount : Nat = amountPaid;
-                };
-                D.print("GameState: createUserMainerAgent - canisterEntry: "# debug_show(canisterEntry));
-                switch (putUserMainerAgent(canisterEntry)) {
-                    case (true) {
-                        D.print("GameState: createUserMainerAgent - putUserMainerAgent: true");
-                        // Track redeemed transaction blocks to ensure no double spending
-                        switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                            case (false) {
-                                D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: false");
-                            };
-                            case (true) {
-                                // continue
-                                D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: true");
+                    // requireBoundMemo = false: #MainerCreation has no target canister yet at payment time,
+                    // so the binding doesn't apply. The check inside verifyIncomingPayment is gated on
+                    // #MainerTopUp anyway.
+                    let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                    D.print("GameState: createUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
+                    switch (verificationResponse) {
+                        case (#Ok(verificationResult)) {
+                            verifiedPayment := verificationResult.verified;
+                            amountPaid := verificationResult.amountPaid;
+                        };
+                        case (_) {
+                            // Outcomment this for testing without actual ICP payment
+                            if (Principal.isController(msg.caller)) {
+                                verifiedPayment := true; 
+                                amountPaid := 6 * Constants.CYCLES_TRILLION; // #own needs this much... TODO: amount is in ICP, not cycles
+                                continueForAdminWithoutPaymentVerification := true; // continue with creation
+                                D.print("GameState: createUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
+                            } else {
+                                return #Err(#Other("Payment verification failed")); 
                             };
                         };
-                        return #Ok(canisterEntry);
                     };
-                    case (false) {
-                        D.print("GameState: createUserMainerAgent - putUserMainerAgent: false");
-                        return #Err(#FailedOperation);
-                    }
                 };
+            };
+
+            if (not verifiedPayment) {
+                return #Err(#Other("Payment couldn't be verified"));
+            }; // Testing: comment out this check for testing locally
+
+            var handleResponse : Types.HandleIncomingFundsResult = #Err(#FailedOperation);
+            switch (mainerConfig.mainerAgentCanisterType) {
+                case (#ShareService) {
+                    // Skip handling of funds in case of ShareService, which is created by an Admin (Controller)
+                    // We do need a value for cyclesForMainer, because it is used by the creation process
+                    if (not Principal.isController(msg.caller)) {
+                        D.print("GameState: createUserMainerAgent - ERROR: Not a controller. Only controllers can create a ShareService.");
+                        return #Err(#Unauthorized);
+                    };
+                    let cyclesForMainer = cyclesCreateMainerLlmTargetBalance  + costCreateMainerLlm + 
+                                          costCreateMcMainerLlm + costCreateMainerCtrl + 
+                                          cyclesCreateMainerMarginGs + cyclesCreatemMainerMarginMc + 1 * Constants.CYCLES_MILLION; // 1M for calculation buffer
+                    handleResponse := #Ok({cyclesForMainer : Nat = cyclesForMainer; cyclesForProtocol : Nat = 0});
+                };
+                case (_) {
+                    D.print("GameState: createUserMainerAgent - mainerConfig.mainerAgentCanisterType: "# debug_show(mainerConfig.mainerAgentCanisterType));
+                    if (Principal.isController(msg.caller) and continueForAdminWithoutPaymentVerification) {
+                        D.print("GameState: createUserMainerAgent - continueForAdminWithoutPaymentVerification: true");
+                        handleResponse := #Ok({cyclesForMainer : Nat = amountPaid; cyclesForProtocol : Nat = 0});
+                    } else {
+                        let transactionEntry : Types.RedeemedTransactionBlock = {
+                            paymentTransactionBlockId : Nat64 = transactionToVerify;
+                            creationTimestamp : Nat64 = creationTimestamp;
+                            redeemedBy : Principal = msg.caller;
+                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                            amount : Nat = amountPaid;
+                        };
+                        handleResponse := await handleIncomingFunds(transactionEntry);
+                    };
+                };
+            };
+            D.print("GameState: createUserMainerAgent - handleResponse: "# debug_show(handleResponse));
+
+            switch (handleResponse) {
+                case (#Err(error)) {
+                    return #Err(#FailedOperation);
+                };
+                case (#Ok(handleResult)) {
+                    let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
+                    let updatedMainerConfig : Types.MainerConfigurationInput = {
+                        mainerAgentCanisterType: Types.MainerAgentCanisterType = mainerConfig.mainerAgentCanisterType;
+                        selectedLLM : ?Types.SelectableMainerLLMs = mainerConfig.selectedLLM;
+                        cyclesForMainer : Nat = handleResult.cyclesForMainer; // to be used by the creation process
+                        subnetCtrl : Text = mainerSubnets.subnetCtrl; // the subnet where the mAIner Controller will be created
+                        subnetLlm : Text = mainerSubnets.subnetLlm; // the subnet where the mAIner LLM will be created
+                    };
+                    let canisterEntry : Types.OfficialMainerAgentCanister = {
+                        address : Text = ""; // To be assigned (when Controller canister is created)
+                        subnet : Text = ""; // To be assigned (when Controller canister is created)
+                        canisterType: Types.ProtocolCanisterType = #MainerAgent(mainerConfig.mainerAgentCanisterType);
+                        creationTimestamp : Nat64 = creationTimestamp;
+                        createdBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
+                        ownedBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
+                        status : Types.CanisterStatus = #Paid;
+                        mainerConfig : Types.MainerConfigurationInput = updatedMainerConfig;
+                    };
+                    let newTransactionEntry : Types.RedeemedTransactionBlock = {
+                        paymentTransactionBlockId : Nat64 = transactionToVerify;
+                        creationTimestamp : Nat64 = canisterEntry.creationTimestamp;
+                        redeemedBy : Principal = msg.caller;
+                        redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                        amount : Nat = amountPaid;
+                    };
+                    D.print("GameState: createUserMainerAgent - canisterEntry: "# debug_show(canisterEntry));
+                    switch (putUserMainerAgent(canisterEntry)) {
+                        case (true) {
+                            D.print("GameState: createUserMainerAgent - putUserMainerAgent: true");
+                            // Track redeemed transaction blocks to ensure no double spending
+                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
+                                case (false) {
+                                    D.print("GameState: createUserMainerAgent - ERROR: putRedeemedTransactionBlock: false, the block was redeemed despite its reservation");
+                                };
+                                case (true) {
+                                    // continue
+                                    D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: true");
+                                };
+                            };
+                            return #Ok(canisterEntry);
+                        };
+                        case (false) {
+                            D.print("GameState: createUserMainerAgent - putUserMainerAgent: false");
+                            return #Err(#FailedOperation);
+                        }
+                    };
+                };
+            };
+        } finally {
+            if (reservesBlock) {
+                releaseIcpBlock(transactionToVerify);
             };
         };
     };
@@ -5694,34 +5875,15 @@ persistent actor class GameStateCanister() = this {
         };
         switch (mainerConfig.mainerAgentCanisterType) {
             case (#Own) {
-                // Ensure this transaction block hasn't been redeemed yet (no double spending)
-                switch (checkExistingTransactionBlock(transactionToVerify)) {
-                    case (false) {
-                        // new transaction, continue
-                        // Check that not too many mAIners are being created
-                        if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
-                            return #Err(#Other("Limit of mAIners reached"));
-                        };
-                    };
-                    case (true) {
-                        // already redeem transaction
-                        return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
-                    };
+                // Check that not too many mAIners are being created
+                if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
+                    return #Err(#Other("Limit of mAIners reached"));
                 };
             };
             case (#ShareAgent) {
-                switch (checkExistingTransactionBlock(transactionToVerify)) {
-                    case (false) {
-                        // new transaction, continue
-                        // Check that not too many mAIners are being created
-                        if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
-                            return #Err(#Other("Limit of mAIners reached"));
-                        };
-                    };
-                    case (true) {
-                        // already redeem transaction
-                        return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
-                    };
+                // Check that not too many mAIners are being created
+                if (isLimitForCreatingMainerReached(mainerConfig.mainerAgentCanisterType)) {
+                    return #Err(#Other("Limit of mAIners reached"));
                 };
             };
             case (#ShareService) {
@@ -5733,184 +5895,199 @@ persistent actor class GameStateCanister() = this {
             case (_) { return #Err(#Other("Unsupported")); }
         };
 
-        D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending).
+        // A ShareService is created by an admin without a payment.
+        let reservesBlock = switch (mainerConfig.mainerAgentCanisterType) {
+            case (#ShareService) { false };
+            case (_) { true };
+        };
+        if (reservesBlock and not reserveIcpBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
+        };
+        try {
+            D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
 
-        // Verify that the user has an unlocked mAIner entry of the mainerAgentCanisterType type (thus is allowed to create the new mAIner)
-        switch (getUserMainerAgents(msg.caller)) {
-            case (null) {
-                return #Err(#Unauthorized);
-            };
-            case (?userMainerEntries) {
-                // Find entry by creationTimestamp as no Controller address exists yet
-                switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialProtocolCanister) : Bool { mainerEntry.creationTimestamp == mainerCreationInput.creationTimestamp } )) {
-                    case (null) {
-                        return #Err(#InvalidId);
-                    };
-                    case (?userMainerEntry) {
-                        // Sanity checks on userMainerEntry (i.e. info provided is correct and matches entry info)
-                        if (userMainerEntry.address != "") {
-                            // At this point, no canister should have been created, i.e. no canister address
+            // Verify that the user has an unlocked mAIner entry of the mainerAgentCanisterType type (thus is allowed to create the new mAIner)
+            switch (getUserMainerAgents(msg.caller)) {
+                case (null) {
+                    return #Err(#Unauthorized);
+                };
+                case (?userMainerEntries) {
+                    // Find entry by creationTimestamp as no Controller address exists yet
+                    switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialProtocolCanister) : Bool { mainerEntry.creationTimestamp == mainerCreationInput.creationTimestamp } )) {
+                        case (null) {
                             return #Err(#InvalidId);
                         };
-                        switch (userMainerEntry.canisterType) {
-                            case (#MainerAgent(mainerType)) {
-                                if (mainerConfig.mainerAgentCanisterType != mainerType) {
-                                    // wrong mAIner type (Own vs Shared)
-                                    return #Err(#InvalidId);
+                        case (?userMainerEntry) {
+                            // Sanity checks on userMainerEntry (i.e. info provided is correct and matches entry info)
+                            if (userMainerEntry.address != "") {
+                                // At this point, no canister should have been created, i.e. no canister address
+                                return #Err(#InvalidId);
+                            };
+                            switch (userMainerEntry.canisterType) {
+                                case (#MainerAgent(mainerType)) {
+                                    if (mainerConfig.mainerAgentCanisterType != mainerType) {
+                                        // wrong mAIner type (Own vs Shared)
+                                        return #Err(#InvalidId);
+                                    };
+                                    // continue
                                 };
-                                // continue
+                                case (_) { return #Err(#Other("Unsupported")); }
                             };
-                            case (_) { return #Err(#Other("Unsupported")); }
-                        };
-                        switch (userMainerEntry.status) {
-                            case (#Unlocked) {
-                                // continue
+                            switch (userMainerEntry.status) {
+                                case (#Unlocked) {
+                                    // continue
+                                };
+                                case (#Paid) {
+                                    return #Err(#Other("Continue with next call in flow"));
+                                };
+                                case (_) { return #Err(#Other("Unsupported")); }
                             };
-                            case (#Paid) {
-                                return #Err(#Other("Continue with next call in flow"));
-                            };
-                            case (_) { return #Err(#Other("Unsupported")); }
-                        };
-                    };
-                };
-            };
-        };
-
-        // Verify user's payment for this agent via the TransactionBlockId
-        var verifiedPayment : Bool = false;
-        var amountPaid : Nat = 0;
-        let redeemedFor : Types.RedeemedForOptions = #MainerCreation(mainerConfig.mainerAgentCanisterType);
-        let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-        var continueForAdminWithoutPaymentVerification : Bool = false;
-        // Testing: comment out this switch statement for testing locally
-        switch (mainerConfig.mainerAgentCanisterType) {
-            case (#ShareService) {
-                // Skip payment verification in case of ShareService, which is created by an Admin (Controller)
-                if (not Principal.isController(msg.caller)) {
-                    return #Err(#Unauthorized);
-                };
-                verifiedPayment := true;
-            };
-            case (_) {
-                let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
-                    paymentTransactionBlockId : Nat64 = transactionToVerify;
-                    creationTimestamp : Nat64 = creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
-                    redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                    amount : Nat = amountPaid; // to be updated
-                };
-                D.print("GameState: whitelistCreateUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-
-                let verificationResponse = await whitelistVerifyIncomingPayment(transactionEntryToVerify);
-                D.print("GameState: whitelistCreateUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
-                switch (verificationResponse) {
-                    case (#Ok(verificationResult)) {
-                        verifiedPayment := verificationResult.verified;
-                        amountPaid := verificationResult.amountPaid;
-                    };
-                    case (_) {
-                        // Outcomment this for testing without actual ICP payment
-                        if (Principal.isController(msg.caller)) {
-                            verifiedPayment := true; 
-                            amountPaid := 6 * Constants.CYCLES_TRILLION; // #own needs this much... TODO: amount is in ICP, not cycles
-                            continueForAdminWithoutPaymentVerification := true; // continue with creation
-                            D.print("GameState: whitelistCreateUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
-                        } else {
-                            return #Err(#Other("Payment verification failed")); 
                         };
                     };
                 };
             };
-        };
 
-        if (not verifiedPayment) {
-            return #Err(#Other("Payment couldn't be verified"));
-        }; // Testing: comment out this check for testing locally
-
-        var handleResponse : Types.HandleIncomingFundsResult = #Err(#FailedOperation);
-        switch (mainerConfig.mainerAgentCanisterType) {
-            case (#ShareService) {
-                // Skip handling of funds in case of ShareService, which is created by an Admin (Controller)
-                // We do need a value for cyclesForMainer, because it is used by the creation process
-                if (not Principal.isController(msg.caller)) {
-                    D.print("GameState: whitelistCreateUserMainerAgent - ERROR: Not a controller. Only controllers can create a ShareService.");
-                    return #Err(#Unauthorized);
+            // Verify user's payment for this agent via the TransactionBlockId
+            var verifiedPayment : Bool = false;
+            var amountPaid : Nat = 0;
+            let redeemedFor : Types.RedeemedForOptions = #MainerCreation(mainerConfig.mainerAgentCanisterType);
+            let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+            var continueForAdminWithoutPaymentVerification : Bool = false;
+            // Testing: comment out this switch statement for testing locally
+            switch (mainerConfig.mainerAgentCanisterType) {
+                case (#ShareService) {
+                    // Skip payment verification in case of ShareService, which is created by an Admin (Controller)
+                    if (not Principal.isController(msg.caller)) {
+                        return #Err(#Unauthorized);
+                    };
+                    verifiedPayment := true;
                 };
-                let cyclesForMainer = cyclesCreateMainerLlmTargetBalance  + costCreateMainerLlm + 
-                                      costCreateMcMainerLlm + costCreateMainerCtrl + 
-                                      cyclesCreateMainerMarginGs + cyclesCreatemMainerMarginMc + 1 * Constants.CYCLES_MILLION; // 1M for calculation buffer
-                handleResponse := #Ok({cyclesForMainer : Nat = cyclesForMainer; cyclesForProtocol : Nat = 0});
-            };
-            case (_) {
-                D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig.mainerAgentCanisterType: "# debug_show(mainerConfig.mainerAgentCanisterType));
-                if (Principal.isController(msg.caller) and continueForAdminWithoutPaymentVerification) {
-                    D.print("GameState: whitelistCreateUserMainerAgent - continueForAdminWithoutPaymentVerification: true");
-                    handleResponse := #Ok({cyclesForMainer : Nat = amountPaid; cyclesForProtocol : Nat = 0});
-                } else {
-                    let transactionEntry : Types.RedeemedTransactionBlock = {
+                case (_) {
+                    let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
                         paymentTransactionBlockId : Nat64 = transactionToVerify;
                         creationTimestamp : Nat64 = creationTimestamp;
                         redeemedBy : Principal = msg.caller;
                         redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                        amount : Nat = amountPaid;
+                        amount : Nat = amountPaid; // to be updated
                     };
-                    handleResponse := await whitelistHandleIncomingFunds(transactionEntry);
-                };
-            };
-        };
-        D.print("GameState: whitelistCreateUserMainerAgent - handleResponse: "# debug_show(handleResponse));
+                    D.print("GameState: whitelistCreateUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
 
-        switch (handleResponse) {
-            case (#Err(error)) {
-                return #Err(#FailedOperation);
-            };
-            case (#Ok(handleResult)) {
-                let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
-                let updatedMainerConfig : Types.MainerConfigurationInput = {
-                    mainerAgentCanisterType: Types.MainerAgentCanisterType = mainerConfig.mainerAgentCanisterType;
-                    selectedLLM : ?Types.SelectableMainerLLMs = mainerConfig.selectedLLM;
-                    cyclesForMainer : Nat = handleResult.cyclesForMainer; // to be used by the creation process
-                    subnetCtrl : Text = mainerSubnets.subnetCtrl; // the subnet where the mAIner Controller will be created
-                    subnetLlm : Text = mainerSubnets.subnetLlm; // the subnet where the mAIner LLM will be created
-                };
-                let canisterEntry : Types.OfficialMainerAgentCanister = {
-                    address : Text = ""; // To be assigned (when Controller canister is created)
-                    subnet : Text = ""; // To be assigned (when Controller canister is created)
-                    canisterType: Types.ProtocolCanisterType = #MainerAgent(mainerConfig.mainerAgentCanisterType);
-                    creationTimestamp : Nat64 = mainerCreationInput.creationTimestamp; // Original timestamp (from Unlocked mAIner entry)
-                    createdBy : Principal = mainerCreationInput.createdBy; // Original creator (usually admin)
-                    ownedBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
-                    status : Types.CanisterStatus = #Paid;
-                    mainerConfig : Types.MainerConfigurationInput = updatedMainerConfig;
-                };
-                let newTransactionEntry : Types.RedeemedTransactionBlock = {
-                    paymentTransactionBlockId : Nat64 = transactionToVerify;
-                    creationTimestamp : Nat64 = canisterEntry.creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
-                    redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                    amount : Nat = amountPaid;
-                };
-                D.print("GameState: whitelistCreateUserMainerAgent - canisterEntry: "# debug_show(canisterEntry));
-                switch (putUserMainerAgent(canisterEntry)) {
-                    case (true) {
-                        D.print("GameState: whitelistCreateUserMainerAgent - putUserMainerAgent: true");
-                        // Track redeemed transaction blocks to ensure no double spending
-                        switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                            case (false) {
-                                D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: false");
-                            };
-                            case (true) {
-                                // continue
-                                D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: true");
+                    let verificationResponse = await whitelistVerifyIncomingPayment(transactionEntryToVerify);
+                    D.print("GameState: whitelistCreateUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
+                    switch (verificationResponse) {
+                        case (#Ok(verificationResult)) {
+                            verifiedPayment := verificationResult.verified;
+                            amountPaid := verificationResult.amountPaid;
+                        };
+                        case (_) {
+                            // Outcomment this for testing without actual ICP payment
+                            if (Principal.isController(msg.caller)) {
+                                verifiedPayment := true; 
+                                amountPaid := 6 * Constants.CYCLES_TRILLION; // #own needs this much... TODO: amount is in ICP, not cycles
+                                continueForAdminWithoutPaymentVerification := true; // continue with creation
+                                D.print("GameState: whitelistCreateUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
+                            } else {
+                                return #Err(#Other("Payment verification failed")); 
                             };
                         };
-                        return #Ok(canisterEntry);
                     };
-                    case (false) {
-                        D.print("GameState: whitelistCreateUserMainerAgent - putUserMainerAgent: false");
-                        return #Err(#FailedOperation);
-                    }
                 };
+            };
+
+            if (not verifiedPayment) {
+                return #Err(#Other("Payment couldn't be verified"));
+            }; // Testing: comment out this check for testing locally
+
+            var handleResponse : Types.HandleIncomingFundsResult = #Err(#FailedOperation);
+            switch (mainerConfig.mainerAgentCanisterType) {
+                case (#ShareService) {
+                    // Skip handling of funds in case of ShareService, which is created by an Admin (Controller)
+                    // We do need a value for cyclesForMainer, because it is used by the creation process
+                    if (not Principal.isController(msg.caller)) {
+                        D.print("GameState: whitelistCreateUserMainerAgent - ERROR: Not a controller. Only controllers can create a ShareService.");
+                        return #Err(#Unauthorized);
+                    };
+                    let cyclesForMainer = cyclesCreateMainerLlmTargetBalance  + costCreateMainerLlm + 
+                                          costCreateMcMainerLlm + costCreateMainerCtrl + 
+                                          cyclesCreateMainerMarginGs + cyclesCreatemMainerMarginMc + 1 * Constants.CYCLES_MILLION; // 1M for calculation buffer
+                    handleResponse := #Ok({cyclesForMainer : Nat = cyclesForMainer; cyclesForProtocol : Nat = 0});
+                };
+                case (_) {
+                    D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig.mainerAgentCanisterType: "# debug_show(mainerConfig.mainerAgentCanisterType));
+                    if (Principal.isController(msg.caller) and continueForAdminWithoutPaymentVerification) {
+                        D.print("GameState: whitelistCreateUserMainerAgent - continueForAdminWithoutPaymentVerification: true");
+                        handleResponse := #Ok({cyclesForMainer : Nat = amountPaid; cyclesForProtocol : Nat = 0});
+                    } else {
+                        let transactionEntry : Types.RedeemedTransactionBlock = {
+                            paymentTransactionBlockId : Nat64 = transactionToVerify;
+                            creationTimestamp : Nat64 = creationTimestamp;
+                            redeemedBy : Principal = msg.caller;
+                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                            amount : Nat = amountPaid;
+                        };
+                        handleResponse := await whitelistHandleIncomingFunds(transactionEntry);
+                    };
+                };
+            };
+            D.print("GameState: whitelistCreateUserMainerAgent - handleResponse: "# debug_show(handleResponse));
+
+            switch (handleResponse) {
+                case (#Err(error)) {
+                    return #Err(#FailedOperation);
+                };
+                case (#Ok(handleResult)) {
+                    let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
+                    let updatedMainerConfig : Types.MainerConfigurationInput = {
+                        mainerAgentCanisterType: Types.MainerAgentCanisterType = mainerConfig.mainerAgentCanisterType;
+                        selectedLLM : ?Types.SelectableMainerLLMs = mainerConfig.selectedLLM;
+                        cyclesForMainer : Nat = handleResult.cyclesForMainer; // to be used by the creation process
+                        subnetCtrl : Text = mainerSubnets.subnetCtrl; // the subnet where the mAIner Controller will be created
+                        subnetLlm : Text = mainerSubnets.subnetLlm; // the subnet where the mAIner LLM will be created
+                    };
+                    let canisterEntry : Types.OfficialMainerAgentCanister = {
+                        address : Text = ""; // To be assigned (when Controller canister is created)
+                        subnet : Text = ""; // To be assigned (when Controller canister is created)
+                        canisterType: Types.ProtocolCanisterType = #MainerAgent(mainerConfig.mainerAgentCanisterType);
+                        creationTimestamp : Nat64 = mainerCreationInput.creationTimestamp; // Original timestamp (from Unlocked mAIner entry)
+                        createdBy : Principal = mainerCreationInput.createdBy; // Original creator (usually admin)
+                        ownedBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
+                        status : Types.CanisterStatus = #Paid;
+                        mainerConfig : Types.MainerConfigurationInput = updatedMainerConfig;
+                    };
+                    let newTransactionEntry : Types.RedeemedTransactionBlock = {
+                        paymentTransactionBlockId : Nat64 = transactionToVerify;
+                        creationTimestamp : Nat64 = canisterEntry.creationTimestamp;
+                        redeemedBy : Principal = msg.caller;
+                        redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                        amount : Nat = amountPaid;
+                    };
+                    D.print("GameState: whitelistCreateUserMainerAgent - canisterEntry: "# debug_show(canisterEntry));
+                    switch (putUserMainerAgent(canisterEntry)) {
+                        case (true) {
+                            D.print("GameState: whitelistCreateUserMainerAgent - putUserMainerAgent: true");
+                            // Track redeemed transaction blocks to ensure no double spending
+                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
+                                case (false) {
+                                    D.print("GameState: whitelistCreateUserMainerAgent - ERROR: putRedeemedTransactionBlock: false, the block was redeemed despite its reservation");
+                                };
+                                case (true) {
+                                    // continue
+                                    D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: true");
+                                };
+                            };
+                            return #Ok(canisterEntry);
+                        };
+                        case (false) {
+                            D.print("GameState: whitelistCreateUserMainerAgent - putUserMainerAgent: false");
+                            return #Err(#FailedOperation);
+                        }
+                    };
+                };
+            };
+        } finally {
+            if (reservesBlock) {
+                releaseIcpBlock(transactionToVerify);
             };
         };
     };
@@ -7226,66 +7403,64 @@ persistent actor class GameStateCanister() = this {
         };
         D.print("GameState: topUpCyclesForMainerAgent - mainerTopUpInfo: "# debug_show(mainerTopUpInfo));
 
-        // Ensure this transaction block hasn't been redeemed yet (no double spending)     
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        switch (checkExistingTransactionBlock(transactionToVerify)) {
-            case (false) {
-                // new transaction, continue
-            };
-            case (true) {
-                // already redeem transaction
-                return #Err(#Other("Already redeemd this transaction block")); // no double spending
-            };
+        if (not reserveIcpBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemd this transaction block")); // no double spending
         };
+        try {
 
-        // Sanity checks on provided mAIner info
-        let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
-        if (not Principal.equal(mainerInfo.ownedBy, msg.caller)) {
-            // Only the mAIner owner may call this
-            return #Err(#Unauthorized);
-        };
-        if (mainerInfo.address == "") {
-            // The mAIner Controller canister address is needed
-            return #Err(#InvalidId);
-        };
-        switch (mainerInfo.canisterType) {
-            case (#MainerAgent(_)) {
-                // continue
-            };
-            case (_) { return #Err(#Other("Unsupported")); }
-        };
-
-        // Verify existing mAIner entry
-        switch (getUserMainerAgents(msg.caller)) {
-            case (null) {
+            // Sanity checks on provided mAIner info
+            let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
+            if (not Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+                // Only the mAIner owner may call this
                 return #Err(#Unauthorized);
             };
-            case (?userMainerEntries) {
-                switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
-                    case (null) {
-                        return #Err(#InvalidId);
-                    };
-                    case (?userMainerEntry) {
-                        // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
-                        switch (userMainerEntry.canisterType) {
-                            case (#MainerAgent(_)) {
-                                // continue
-                            };
-                            case (_) { return #Err(#Other("Unsupported")); }
-                        };
+            if (mainerInfo.address == "") {
+                // The mAIner Controller canister address is needed
+                return #Err(#InvalidId);
+            };
+            switch (mainerInfo.canisterType) {
+                case (#MainerAgent(_)) {
+                    // continue
+                };
+                case (_) { return #Err(#Other("Unsupported")); }
+            };
 
-                        switch (await processTopUpCyclesForMainer({
-                            caller = msg.caller;
-                            paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
-                            mainerEntry = userMainerEntry;
-                            requireBoundMemo = false; // PHASE 1: dual-accept legacy memos. Flip to true in Phase 2.
-                        })) {
-                            case (#Ok(result)) { return #Ok(result.mainerEntry); };
-                            case (#Err(err)) { return #Err(err); };
+            // Verify existing mAIner entry
+            switch (getUserMainerAgents(msg.caller)) {
+                case (null) {
+                    return #Err(#Unauthorized);
+                };
+                case (?userMainerEntries) {
+                    switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
+                        case (null) {
+                            return #Err(#InvalidId);
+                        };
+                        case (?userMainerEntry) {
+                            // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
+                            switch (userMainerEntry.canisterType) {
+                                case (#MainerAgent(_)) {
+                                    // continue
+                                };
+                                case (_) { return #Err(#Other("Unsupported")); }
+                            };
+
+                            switch (await processTopUpCyclesForMainer({
+                                caller = msg.caller;
+                                paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
+                                mainerEntry = userMainerEntry;
+                                requireBoundMemo = false; // PHASE 1: dual-accept legacy memos. Flip to true in Phase 2.
+                            })) {
+                                case (#Ok(result)) { return #Ok(result.mainerEntry); };
+                                case (#Err(err)) { return #Err(err); };
+                            };
                         };
                     };
                 };
             };
+        } finally {
+            releaseIcpBlock(transactionToVerify);
         };
     };
 
@@ -7302,55 +7477,53 @@ persistent actor class GameStateCanister() = this {
         };
         D.print("GameState: topUpCyclesForAnyMainerAgent - mainerTopUpInfo: "# debug_show(mainerTopUpInfo));
 
-        // Ensure this transaction block hasn't been redeemed yet (no double spending)
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        switch (checkExistingTransactionBlock(transactionToVerify)) {
-            case (false) {
-                // new transaction, continue
-            };
-            case (true) {
-                return #Err(#Other("Already redeemd this transaction block"));
-            };
+        if (not reserveIcpBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemd this transaction block"));
         };
+        try {
 
-        if (mainerTopUpInfo.mainerAgentAddress == "") {
-            return #Err(#InvalidId);
-        };
-
-        switch (getMainerAgentCanister(mainerTopUpInfo.mainerAgentAddress)) {
-            case (null) {
+            if (mainerTopUpInfo.mainerAgentAddress == "") {
                 return #Err(#InvalidId);
             };
-            case (?mainerEntry) {
-                switch (mainerEntry.canisterType) {
-                    case (#MainerAgent(_)) {
-                        // continue
-                    };
-                    case (_) { return #Err(#Other("Unsupported")); }
+
+            switch (getMainerAgentCanister(mainerTopUpInfo.mainerAgentAddress)) {
+                case (null) {
+                    return #Err(#InvalidId);
                 };
-                switch (await processTopUpCyclesForMainer({
-                    caller = msg.caller;
-                    paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
-                    mainerEntry;
-                    requireBoundMemo = true;
-                })) {
-                    case (#Ok(result)) {
-                        return #Ok({
-                            cyclesAdded = result.cyclesAdded;
-                            mainerAgentAddress = result.mainerEntry.address;
-                        });
+                case (?mainerEntry) {
+                    switch (mainerEntry.canisterType) {
+                        case (#MainerAgent(_)) {
+                            // continue
+                        };
+                        case (_) { return #Err(#Other("Unsupported")); }
                     };
-                    case (#Err(err)) { return #Err(err); };
+                    switch (await processTopUpCyclesForMainer({
+                        caller = msg.caller;
+                        paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
+                        mainerEntry;
+                        requireBoundMemo = true;
+                    })) {
+                        case (#Ok(result)) {
+                            return #Ok({
+                                cyclesAdded = result.cyclesAdded;
+                                mainerAgentAddress = result.mainerEntry.address;
+                            });
+                        };
+                        case (#Err(err)) { return #Err(err); };
+                    };
                 };
             };
+        } finally {
+            releaseIcpBlock(transactionToVerify);
         };
     };
 
     // Shared post-gate logic for top-up endpoints: verify the ICP payment,
-    // run handleIncomingFunds, deliver cycles to the mAIner (with an
-    // IC0.deposit_cycles fallback for frozen canisters), and record the
-    // redeemed transaction block. The caller is responsible for all gating
-    // (anonymous, pause, double-spend, ownership, mAIner lookup, canisterType).
+    // run handleIncomingFunds, then redeem the block and deliver the cycles
+    // (redeemAndDeliverMainerTopUp). The caller is responsible for all gating
+    // (anonymous, pause, reserving the block, ownership, mAIner lookup, canisterType).
     private func processTopUpCyclesForMainer(input : Types.ProcessTopUpInput) : async Types.Result<Types.ProcessTopUpResult, Types.ApiError> {
         let { caller; paymentTransactionBlockId; mainerEntry } = input;
         // Verify user's payment for this agent via the TransactionBlockId
@@ -7400,70 +7573,15 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(handleResult)) {
                 D.print("GameState: processTopUpCyclesForMainer - handleResult: " # debug_show(handleResult));
                 // Credit mAIner agent with cycles (the user paid for)
-                try {
-                    let Mainer_Actor : Types.MainerAgentCtrlbCanister = actor (mainerEntry.address);
-                    D.print("GameState: processTopUpCyclesForMainer - calling Cycles.add for = " # debug_show(handleResult.cyclesForMainer) # " Cycles");
-                    var addCyclesResponse : Types.AddCyclesResult = #Err(#Other("addCycles call didn't work"));
-                    try {
-                        Cycles.add<system>(handleResult.cyclesForMainer);
-                        D.print("GameState: processTopUpCyclesForMainer - calling Mainer_Actor.addCycles");
-                        addCyclesResponse := await Mainer_Actor.addCycles();
-                    } catch (e) {
-                        D.print("GameState: processTopUpCyclesForMainer - Failed to call addCycles on mAIner: " # mainerEntry.address # " " # Error.message(e));
-                        // try again below
+                switch (await redeemAndDeliverMainerTopUp(#ICP, newTransactionEntry, mainerEntry.address, handleResult.cyclesForMainer)) {
+                    case (#Ok(addCyclesResult)) {
+                        D.print("GameState: processTopUpCyclesForMainer - addCyclesResult: " # debug_show(addCyclesResult));
+                        return #Ok({ mainerEntry = mainerEntry; cyclesAdded = handleResult.cyclesForMainer; });
                     };
-                    D.print("GameState: processTopUpCyclesForMainer - addCyclesResponse: " # debug_show(addCyclesResponse));
-                    switch (addCyclesResponse) {
-                        case (#Err(error)) {
-                            D.print("GameState: processTopUpCyclesForMainer - addCyclesResponse error: " # debug_show(error));
-                            // mAIner canister might be frozen due to too low cycles, so unfreeze canister by sending some cycles via the system API first
-                            let cyclesToUnfreezeMainer = 100 * Constants.CYCLES_BILLION;
-                            Cycles.add<system>(cyclesToUnfreezeMainer);
-                            let deposit_cycles_args = { canister_id : Principal = Principal.fromText(mainerEntry.address); };
-                            let _ = await IC0.deposit_cycles(deposit_cycles_args);
-                            D.print("GameState: processTopUpCyclesForMainer - Sent cycles to mAIner via IC0.deposit_cycles: " # debug_show(deposit_cycles_args));
-                            // then send any remaining cycles via the dedicated endpoint
-                            if (handleResult.cyclesForMainer > cyclesToUnfreezeMainer) {
-                                let remainingCycles = handleResult.cyclesForMainer - cyclesToUnfreezeMainer;
-                                D.print("GameState: processTopUpCyclesForMainer - calling addCycles on mAIner with remainingCycles: " # debug_show(remainingCycles));
-                                Cycles.add<system>(remainingCycles);
-                                addCyclesResponse := await Mainer_Actor.addCycles();
-                            } else {
-                                // Record successful cycles deposit
-                                let sentCyclesResult : Types.AddCyclesRecord = {
-                                    added : Bool = true;
-                                    amount : Nat = cyclesToUnfreezeMainer;
-                                };
-                                addCyclesResponse := #Ok(sentCyclesResult);
-                            };
-                        };
-                        case (_) {
-                            // continue as addCycles was successful
-                        };
+                    case (#Err(error)) {
+                        D.print("GameState: processTopUpCyclesForMainer - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
+                        return #Err(#Other("Payment received, but delivering the cycles to mAIner " # mainerEntry.address # " failed. It is recorded for a retry by an admin: " # debug_show(error)));
                     };
-                    switch (addCyclesResponse) {
-                        case (#Err(error)) {
-                            D.print("GameState: processTopUpCyclesForMainer - addCyclesResponse FailedOperation: " # debug_show(error));
-                            return #Err(#FailedOperation);
-                        };
-                        case (#Ok(addCyclesResult)) {
-                            D.print("GameState: processTopUpCyclesForMainer - addCyclesResult: " # debug_show(addCyclesResult));
-                            // Track redeemed transaction blocks to ensure no double spending
-                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                                case (false) { };
-                                case (true) {
-                                    // continue
-                                };
-                            };
-                            return #Ok({
-                                mainerEntry = mainerEntry;
-                                cyclesAdded = handleResult.cyclesForMainer;
-                            });
-                        };
-                    };
-                } catch (e) {
-                    D.print("GameState: processTopUpCyclesForMainer - Failed to credit cycles to mAIner: " # mainerEntry.address # " " # Error.message(e));
-                    return #Err(#Other("GameState: processTopUpCyclesForMainer - Failed to credit cycles to mAIner: " # mainerEntry.address # " " # Error.message(e)));
                 };
             };
         };
@@ -7479,172 +7597,118 @@ persistent actor class GameStateCanister() = this {
         };
         D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - mainerTopUpInfo: "# debug_show(mainerTopUpInfo));
 
-        // Ensure this transaction block hasn't been redeemed yet (no double spending)     
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        switch (checkExistingTransactionBlock(transactionToVerify)) {
-            case (false) {
-                // new transaction, continue
-            };
-            case (true) {
-                // already redeem transaction
-                return #Err(#Other("Already redeemd this transaction block")); // no double spending
-            };
+        if (not reserveIcpBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemd this transaction block")); // no double spending
         };
+        try {
 
-        // Sanity checks on provided mAIner info
-        let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
-        if (Principal.equal(mainerInfo.ownedBy, msg.caller)) {
-            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 01 ");
-            return #Err(#Unauthorized);
-        };
-        if (mainerInfo.address == "") {
-            // The mAIner Controller canister address is needed
-            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 02 ");
-            return #Err(#InvalidId);
-        };
-        switch (mainerInfo.canisterType) {
-            case (#MainerAgent(_)) {
-                // continue
-            };
-            case (_) { return #Err(#Other("Unsupported")); }
-        };
-
-        // Verify existing mAIner entry
-        switch (getUserMainerAgents(mainerInfo.ownedBy)) {
-            case (null) {
-                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 03 ");
+            // Sanity checks on provided mAIner info
+            let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
+            if (Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 01 ");
                 return #Err(#Unauthorized);
             };
-            case (?userMainerEntries) {
-                switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
-                    case (null) {
-                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 04 ");
-                        return #Err(#InvalidId);
-                    };
-                    case (?userMainerEntry) {
-                        // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
-                        switch (userMainerEntry.canisterType) {
-                            case (#MainerAgent(_)) {
-                                // continue
-                            };
-                            case (_) { return #Err(#Other("Unsupported")); }
-                        };
+            if (mainerInfo.address == "") {
+                // The mAIner Controller canister address is needed
+                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 02 ");
+                return #Err(#InvalidId);
+            };
+            switch (mainerInfo.canisterType) {
+                case (#MainerAgent(_)) {
+                    // continue
+                };
+                case (_) { return #Err(#Other("Unsupported")); }
+            };
 
-                        // Verify user had paid for this topup via the TransactionBlockId
-                        var verifiedPayment : Bool = false;
-                        var amountPaid : Nat = 0;
-                        let redeemedFor : Types.RedeemedForOptions = #MainerTopUp(userMainerEntry.address);
-                        let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                        let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
-                            paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                            creationTimestamp : Nat64 = creationTimestamp;
-                            redeemedBy : Principal = msg.caller;
-                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                            amount : Nat = amountPaid; // to be updated
+            // Verify existing mAIner entry
+            switch (getUserMainerAgents(mainerInfo.ownedBy)) {
+                case (null) {
+                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 03 ");
+                    return #Err(#Unauthorized);
+                };
+                case (?userMainerEntries) {
+                    switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
+                        case (null) {
+                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - 04 ");
+                            return #Err(#InvalidId);
                         };
-                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-                        // requireBoundMemo = false: admin recovery path. The controller is manually
-                        // completing a top-up (e.g. one stuck due to a legacy memo), so don't block
-                        // on the memo binding here.
-                        let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
-                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - verificationResponse: "# debug_show(verificationResponse));
-                        switch (verificationResponse) {
-                            case (#Ok(verificationResult)) {
-                                verifiedPayment := verificationResult.verified;
-                                amountPaid := verificationResult.amountPaid;
+                        case (?userMainerEntry) {
+                            // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
+                            switch (userMainerEntry.canisterType) {
+                                case (#MainerAgent(_)) {
+                                    // continue
+                                };
+                                case (_) { return #Err(#Other("Unsupported")); }
                             };
-                            case (_) {
-                                return #Err(#Other("Payment verification failed"));                      
-                            };
-                        };
-                        if (not verifiedPayment) {
-                            return #Err(#Other("Payment couldn't be verified"));
-                        };
 
-                        let newTransactionEntry : Types.RedeemedTransactionBlock = {
-                            paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                            creationTimestamp : Nat64 = creationTimestamp;
-                            redeemedBy : Principal = msg.caller;
-                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                            amount : Nat = amountPaid;
-                        };
-                        let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunds(newTransactionEntry);
-                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse: " # debug_show(handleResponse));
-                        switch (handleResponse) {
-                            case (#Err(error)) {
-                                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse FailedOperation: " # debug_show(error));
-                                return #Err(#FailedOperation);
+                            // Verify user had paid for this topup via the TransactionBlockId
+                            var verifiedPayment : Bool = false;
+                            var amountPaid : Nat = 0;
+                            let redeemedFor : Types.RedeemedForOptions = #MainerTopUp(userMainerEntry.address);
+                            let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+                            let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
+                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
+                                creationTimestamp : Nat64 = creationTimestamp;
+                                redeemedBy : Principal = msg.caller;
+                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                                amount : Nat = amountPaid; // to be updated
                             };
-                            case (#Ok(handleResult)) {
-                                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResult: " # debug_show(handleResult));
-                                // Credit mAIner agent with cycles (the user paid for)
-                                try {
-                                    let Mainer_Actor : Types.MainerAgentCtrlbCanister = actor (userMainerEntry.address);
-                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - calling Cycles.add for = " # debug_show(handleResult.cyclesForMainer) # " Cycles");
-                                    var addCyclesResponse : Types.AddCyclesResult = #Err(#Other("addCycles call didn't work"));
-                                    try {
-                                        Cycles.add<system>(handleResult.cyclesForMainer);
-                                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - calling Mainer_Actor.addCycles");
-                                        addCyclesResponse := await Mainer_Actor.addCycles();
-                                    } catch (e) {
-                                        D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - Failed to call addCycles on mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e));      
-                                        // try again below
-                                    };
-                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResponse: " # debug_show(addCyclesResponse));
-                                    switch (addCyclesResponse) {
-                                        case (#Err(error)) {
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResponse error: " # debug_show(error));
-                                            // mAIner canister might be frozen due to too low cycles, so unfreeze canister by sending some cycles via the system API first
-                                            let cyclesToUnfreezeMainer = 100 * Constants.CYCLES_BILLION; 
-                                            Cycles.add<system>(cyclesToUnfreezeMainer);
-                                            let deposit_cycles_args = { canister_id : Principal = Principal.fromText(userMainerEntry.address); };
-                                            let _ = await IC0.deposit_cycles(deposit_cycles_args);
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - Sent cycles to mAIner via IC0.deposit_cycles: " # debug_show(deposit_cycles_args)); 
-                                            // then send any remaining cycles via the dedicated endpoint
-                                            if (handleResult.cyclesForMainer > cyclesToUnfreezeMainer) {
-                                                let remainingCycles = handleResult.cyclesForMainer - cyclesToUnfreezeMainer;
-                                                D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - calling addCycles on mAIner with remainingCycles: " # debug_show(remainingCycles));
-                                                Cycles.add<system>(remainingCycles);
-                                                addCyclesResponse := await Mainer_Actor.addCycles();
-                                            } else {
-                                                // Record successful cycles deposit
-                                                let sentCyclesResult : Types.AddCyclesRecord = {
-                                                    added : Bool = true;
-                                                    amount : Nat = cyclesToUnfreezeMainer;
-                                                };
-                                                addCyclesResponse := #Ok(sentCyclesResult);
-                                            };
-                                        };
-                                        case (_) {
-                                            // continue as addCycles was successful
-                                        };
-                                    };
-                                    switch (addCyclesResponse) {
-                                        case (#Err(error)) {
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResponse FailedOperation: " # debug_show(error));
-                                            return #Err(#FailedOperation);
-                                        };
-                                        case (#Ok(addCyclesResult)) {
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResult: " # debug_show(addCyclesResult));
-                                            // Track redeemed transaction blocks to ensure no double spending
-                                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                                                case (false) {};
-                                                case (true) {
-                                                    // continue
-                                                };
-                                            };
-                                            return #Ok(userMainerEntry);
-                                        };
-                                    };
-                                } catch (e) {
-                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e));      
-                                    return #Err(#Other("GameState: completeTopUpCyclesForMainerAgentAdmin - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e)));
+                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
+                            // requireBoundMemo = false: admin recovery path. The controller is manually
+                            // completing a top-up (e.g. one stuck due to a legacy memo), so don't block
+                            // on the memo binding here.
+                            let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - verificationResponse: "# debug_show(verificationResponse));
+                            switch (verificationResponse) {
+                                case (#Ok(verificationResult)) {
+                                    verifiedPayment := verificationResult.verified;
+                                    amountPaid := verificationResult.amountPaid;
+                                };
+                                case (_) {
+                                    return #Err(#Other("Payment verification failed"));                      
                                 };
                             };
-                        };                       
+                            if (not verifiedPayment) {
+                                return #Err(#Other("Payment couldn't be verified"));
+                            };
+
+                            let newTransactionEntry : Types.RedeemedTransactionBlock = {
+                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
+                                creationTimestamp : Nat64 = creationTimestamp;
+                                redeemedBy : Principal = msg.caller;
+                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                                amount : Nat = amountPaid;
+                            };
+                            let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunds(newTransactionEntry);
+                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse: " # debug_show(handleResponse));
+                            switch (handleResponse) {
+                                case (#Err(error)) {
+                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse FailedOperation: " # debug_show(error));
+                                    return #Err(#FailedOperation);
+                                };
+                                case (#Ok(handleResult)) {
+                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResult: " # debug_show(handleResult));
+                                    // Credit mAIner agent with cycles (the user paid for)
+                                    switch (await redeemAndDeliverMainerTopUp(#ICP, newTransactionEntry, userMainerEntry.address, handleResult.cyclesForMainer)) {
+                                        case (#Ok(addCyclesResult)) {
+                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResult: " # debug_show(addCyclesResult));
+                                            return #Ok(userMainerEntry);
+                                        };
+                                        case (#Err(error)) {
+                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
+                                            return #Err(#Other("Payment received, but delivering the cycles to mAIner " # userMainerEntry.address # " failed. It is recorded for a retry by an admin: " # debug_show(error)));
+                                        };
+                                    };
+                                };
+                            };                       
+                        };
                     };
                 };
             };
+        } finally {
+            releaseIcpBlock(transactionToVerify);
         };
     };
 
@@ -7663,132 +7727,111 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Other("No topups with FUNNAI are possible currently"));
         };
 
-        // Ensure this transaction block hasn't been redeemed yet (no double spending)     
+        // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        switch (checkExistingFunnaiTransactionBlock(transactionToVerify)) {
-            case (false) {
-                // new transaction, continue
-            };
-            case (true) {
-                // already redeem transaction
-                return #Err(#Other("Already redeemed this transaction block")); // no double spending
-            };
+        if (not reserveFunnaiBlock(transactionToVerify)) {
+            return #Err(#Other("Already redeemed this transaction block")); // no double spending
         };
+        try {
 
-        // Sanity checks on provided mAIner info
-        let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
-        if (not Principal.equal(mainerInfo.ownedBy, msg.caller)) {
-            // Only the mAIner owner may call this
-            return #Err(#Unauthorized);
-        };
-        if (mainerInfo.address == "") {
-            // The mAIner Controller canister address is needed
-            return #Err(#InvalidId);
-        };
-        switch (mainerInfo.canisterType) {
-            case (#MainerAgent(_)) {
-                // continue
-            };
-            case (_) { return #Err(#Other("Unsupported")); }
-        };
-
-        // Verify existing mAIner entry
-        switch (getUserMainerAgents(msg.caller)) {
-            case (null) {
+            // Sanity checks on provided mAIner info
+            let mainerInfo : Types.OfficialMainerAgentCanister = mainerTopUpInfo.mainerAgent;
+            if (not Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+                // Only the mAIner owner may call this
                 return #Err(#Unauthorized);
             };
-            case (?userMainerEntries) {
-                switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
-                    case (null) {
-                        return #Err(#InvalidId);
-                    };
-                    case (?userMainerEntry) {
-                        // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
-                        switch (userMainerEntry.canisterType) {
-                            case (#MainerAgent(_)) {
-                                // continue
-                            };
-                            case (_) { return #Err(#Other("Unsupported")); }
-                        };
+            if (mainerInfo.address == "") {
+                // The mAIner Controller canister address is needed
+                return #Err(#InvalidId);
+            };
+            switch (mainerInfo.canisterType) {
+                case (#MainerAgent(_)) {
+                    // continue
+                };
+                case (_) { return #Err(#Other("Unsupported")); }
+            };
 
-                        // Verify user's FUNNAI payment for this topup via the TransactionBlockId
-                        var verifiedPayment : Bool = false;
-                        var amountPaid : Nat = 0;
-                        let redeemedFor : Types.RedeemedForOptions = #MainerTopUp(userMainerEntry.address);
-                        let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                        let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
-                            paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                            creationTimestamp : Nat64 = creationTimestamp;
-                            redeemedBy : Principal = msg.caller;
-                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                            amount : Nat = amountPaid; // to be updated
+            // Verify existing mAIner entry
+            switch (getUserMainerAgents(msg.caller)) {
+                case (null) {
+                    return #Err(#Unauthorized);
+                };
+                case (?userMainerEntries) {
+                    switch (List.find<Types.OfficialMainerAgentCanister>(userMainerEntries, func(mainerEntry: Types.OfficialMainerAgentCanister) : Bool { mainerEntry.address == mainerInfo.address } )) {
+                        case (null) {
+                            return #Err(#InvalidId);
                         };
-                        let verificationResponse = await verifyIncomingFunnaiPayment(transactionEntryToVerify);
-                        D.print("GameState: topUpCyclesForMainerAgentWithFunnai - verificationResponse: "# debug_show(verificationResponse));
-                        switch (verificationResponse) {
-                            case (#Ok(verificationResult)) {
-                                verifiedPayment := verificationResult.verified;
-                                amountPaid := verificationResult.amountPaid;
+                        case (?userMainerEntry) {
+                            // Sanity checks on userMainerEntry (i.e. address provided is correct and matches entry info)
+                            switch (userMainerEntry.canisterType) {
+                                case (#MainerAgent(_)) {
+                                    // continue
+                                };
+                                case (_) { return #Err(#Other("Unsupported")); }
                             };
-                            case (_) {
-                                return #Err(#Other("Payment verification failed"));                      
-                            };
-                        };
-                        if (not verifiedPayment) {
-                            return #Err(#Other("Payment couldn't be verified"));
-                        };
 
-                        let newTransactionEntry : Types.RedeemedTransactionBlock = {
-                            paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                            creationTimestamp : Nat64 = creationTimestamp;
-                            redeemedBy : Principal = msg.caller;
-                            redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                            amount : Nat = amountPaid;
-                        };
-                        let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunnai(newTransactionEntry);
-                        D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse: " # debug_show(handleResponse));
-                        switch (handleResponse) {
-                            case (#Err(error)) {
-                                D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse FailedOperation: " # debug_show(error));
-                                return #Err(#FailedOperation);
+                            // Verify user's FUNNAI payment for this topup via the TransactionBlockId
+                            var verifiedPayment : Bool = false;
+                            var amountPaid : Nat = 0;
+                            let redeemedFor : Types.RedeemedForOptions = #MainerTopUp(userMainerEntry.address);
+                            let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+                            let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
+                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
+                                creationTimestamp : Nat64 = creationTimestamp;
+                                redeemedBy : Principal = msg.caller;
+                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                                amount : Nat = amountPaid; // to be updated
                             };
-                            case (#Ok(handleResult)) {
-                                D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResult: " # debug_show(handleResult));
-                                // Credit mAIner agent with cycles (the user paid for)
-                                try {
-                                    let Mainer_Actor : Types.MainerAgentCtrlbCanister = actor (userMainerEntry.address);
-                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - calling Cycles.add for = " # debug_show(handleResult.cyclesForMainer) # " Cycles");
-                                    Cycles.add<system>(handleResult.cyclesForMainer);
-                                    
-                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - calling Mainer_Actor.addCycles");
-                                    let addCyclesResponse = await Mainer_Actor.addCycles();
-                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResponse: " # debug_show(addCyclesResponse));
-                                    switch (addCyclesResponse) {
-                                        case (#Err(error)) {
-                                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResponse FailedOperation: " # debug_show(error));
-                                            return #Err(#FailedOperation);
-                                        };
-                                        case (#Ok(addCyclesResult)) {
-                                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResult: " # debug_show(addCyclesResult));
-                                            // Track redeemed FUNNAI transaction blocks to ensure no double spending
-                                            switch (putRedeemedFunnaiTransactionBlock(newTransactionEntry)) {
-                                                case (false) {};
-                                                case (true) {
-                                                    // continue
-                                                };
-                                            };
-                                            return #Ok(userMainerEntry);
-                                        };
-                                    };
-                                } catch (e) {
-                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e));      
-                                    return #Err(#Other("GameState: topUpCyclesForMainerAgentWithFunnai - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e)));
+                            let verificationResponse = await verifyIncomingFunnaiPayment(transactionEntryToVerify);
+                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - verificationResponse: "# debug_show(verificationResponse));
+                            switch (verificationResponse) {
+                                case (#Ok(verificationResult)) {
+                                    verifiedPayment := verificationResult.verified;
+                                    amountPaid := verificationResult.amountPaid;
+                                };
+                                case (_) {
+                                    return #Err(#Other("Payment verification failed"));                      
                                 };
                             };
-                        };                       
+                            if (not verifiedPayment) {
+                                return #Err(#Other("Payment couldn't be verified"));
+                            };
+
+                            let newTransactionEntry : Types.RedeemedTransactionBlock = {
+                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
+                                creationTimestamp : Nat64 = creationTimestamp;
+                                redeemedBy : Principal = msg.caller;
+                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
+                                amount : Nat = amountPaid;
+                            };
+                            let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunnai(newTransactionEntry);
+                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse: " # debug_show(handleResponse));
+                            switch (handleResponse) {
+                                case (#Err(error)) {
+                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse FailedOperation: " # debug_show(error));
+                                    return #Err(#FailedOperation);
+                                };
+                                case (#Ok(handleResult)) {
+                                    D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResult: " # debug_show(handleResult));
+                                    // Credit mAIner agent with cycles (the user paid for)
+                                    switch (await redeemAndDeliverMainerTopUp(#FUNNAI, newTransactionEntry, userMainerEntry.address, handleResult.cyclesForMainer)) {
+                                        case (#Ok(addCyclesResult)) {
+                                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResult: " # debug_show(addCyclesResult));
+                                            return #Ok(userMainerEntry);
+                                        };
+                                        case (#Err(error)) {
+                                            D.print("GameState: topUpCyclesForMainerAgentWithFunnai - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
+                                            return #Err(#Other("Payment received, but delivering the cycles to mAIner " # userMainerEntry.address # " failed. It is recorded for a retry by an admin: " # debug_show(error)));
+                                        };
+                                    };
+                                };
+                            };                       
+                        };
                     };
                 };
             };
+        } finally {
+            releaseFunnaiBlock(transactionToVerify);
         };
     };
 
@@ -8930,7 +8973,7 @@ persistent actor class GameStateCanister() = this {
         return #Ok(getAllMainerTransferFailures());
     };
 
-    public query (msg) func resolveMainerTransferFailureAdmin(resolveInput : Types.ResolveMainerTransferFailureInput) : async Bool {
+    public shared (msg) func resolveMainerTransferFailureAdmin(resolveInput : Types.ResolveMainerTransferFailureInput) : async Bool {
         if (Principal.isAnonymous(msg.caller)) {
             return false;
         };
@@ -9810,6 +9853,7 @@ persistent actor class GameStateCanister() = this {
         userToMarketplaceReservedMainerStorageStable := Iter.toArray(userToMarketplaceReservedMainerStorage.entries());
         marketplaceSalesHistoryStable := Buffer.toArray(marketplaceSalesHistory);
         marketplaceMainerTransferFailuresStorageStable := Iter.toArray(marketplaceMainerTransferFailuresStorage.entries());
+        topUpDeliveriesStorageStable := Iter.toArray(topUpDeliveriesStorage.entries());
     };
 
     system func postupgrade() {
@@ -9859,5 +9903,7 @@ persistent actor class GameStateCanister() = this {
         marketplaceSalesHistoryStable := [];
         marketplaceMainerTransferFailuresStorage := HashMap.fromIter(Iter.fromArray(marketplaceMainerTransferFailuresStorageStable), marketplaceMainerTransferFailuresStorageStable.size(), Nat.equal, Hash.hash);
         marketplaceMainerTransferFailuresStorageStable := [];
+        topUpDeliveriesStorage := HashMap.fromIter(Iter.fromArray(topUpDeliveriesStorageStable), topUpDeliveriesStorageStable.size(), Text.equal, Text.hash);
+        topUpDeliveriesStorageStable := [];
     };
 };

@@ -559,6 +559,39 @@ module Types {
 
     public type RedeemedTransactionBlocksResult = Result<[RedeemedTransactionBlock], ApiError>;
 
+    public type PaymentLedger = {
+        #ICP;
+        #FUNNAI;
+    };
+
+    public type TopUpDeliveryTarget = {
+        #Mainer : CanisterAddress;
+    };
+
+    public type TopUpDeliveryStatus = {
+        #Pending;
+        #Failed : Text;
+    };
+
+    // A paid top-up whose cycles were not (yet) confirmed delivered. The payment block is
+    // already redeemed, so only retryTopUpDeliveryAdmin may deliver cyclesOwed.
+    public type TopUpDelivery = {
+        paymentLedger : PaymentLedger;
+        paymentTransactionBlockId : Nat64;
+        target : TopUpDeliveryTarget;
+        cyclesOwed : Nat;
+        createdAt : Nat64;
+        updatedAt : Nat64;
+        status : TopUpDeliveryStatus;
+    };
+
+    public type TopUpDeliveriesResult = Result<[TopUpDelivery], ApiError>;
+
+    public type RetryTopUpDeliveryInput = {
+        paymentLedger : PaymentLedger;
+        paymentTransactionBlockId : Nat64;
+    };
+
     public type PriceRecord = {
         price : Nat64;
     };

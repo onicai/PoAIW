@@ -1928,6 +1928,57 @@ def test__removeRedeemedTransactionBlockAdmin_anonymous(network: str, identity_a
     assert response == expected_response
 
 
+def test__getTopUpDeliveriesAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test getTopUpDeliveriesAdmin - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getTopUpDeliveriesAdmin",
+        canister_argument="()",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__getTopUpDeliveriesAdmin(network: str) -> None:
+    """Test getTopUpDeliveriesAdmin - a controller gets the pending and failed deliveries."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getTopUpDeliveriesAdmin",
+        canister_argument="()",
+        network=network,
+    )
+    assert response.startswith("(variant { Ok = vec {")
+
+
+def test__retryTopUpDeliveryAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test retryTopUpDeliveryAdmin - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="retryTopUpDeliveryAdmin",
+        canister_argument="(record { paymentLedger = variant { ICP }; paymentTransactionBlockId = 1 : nat64 })",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__retryTopUpDeliveryAdmin_unknown(network: str) -> None:
+    """Test retryTopUpDeliveryAdmin - a block without a pending delivery is rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="retryTopUpDeliveryAdmin",
+        canister_argument="(record { paymentLedger = variant { ICP }; paymentTransactionBlockId = 1 : nat64 })",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { InvalidId } })"
+    assert response == expected_response
+
+
 def test__getRedeemedFunnaiTransactionBlockAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
     """Test getRedeemedFunnaiTransactionBlockAdmin - anonymous caller should be rejected."""
     response = call_canister_api(
