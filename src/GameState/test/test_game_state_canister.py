@@ -2917,3 +2917,112 @@ def test__isCallerMainerOwnedBy_non_mainer_caller(network: str, identity_default
         network=network,
     )
     assert response == "(false)"
+
+
+# =============================================================================
+# Cycles for dApps
+# =============================================================================
+
+CYCLES_RECIPIENT = '(variant { Canister = principal "ryjl3-tyaaa-aaaaa-aaaba-cai" })'
+
+
+def call(method: str, argument: str, network: str) -> str:
+    return call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method=method,
+        canister_argument=argument,
+        network=network,
+    )
+
+
+@pytest.mark.parametrize(
+    "method, argument",
+    [
+        ("topUpCyclesForAnyCanister", '(record { canisterAddress = "ryjl3-tyaaa-aaaaa-aaaba-cai"; paymentTransactionBlockId = 1 : nat64 })'),
+        ("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 100_000_000 : nat; fromSubaccount = null }})"),
+        ("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})'),
+        ("removeCyclesRecipientAdmin", CYCLES_RECIPIENT),
+        ("setCyclesRecipientEnabledAdmin", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; enabled = false }})"),
+        ("getCyclesRecipientsAdmin", "()"),
+        ("setCyclesRecipientAccessAdmin", "(variant { Open })"),
+        ("togglePauseCyclesTopupAdmin", "()"),
+        ("setCyclesTopupLimitsAdmin", "(record { minE8s = 1 : nat; maxE8s = 2 : nat })"),
+    ],
+)
+def test__cycles_for_dapps_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
+    """Every cycles-for-dApps endpoint rejects the anonymous caller."""
+    assert call(method, argument, network) == "(variant { Err = variant { Unauthorized } })"
+
+
+def test__cyclesRecipient_registry(network: str) -> None:
+    """Add, list, disable and remove a cycles recipient."""
+    response = call("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})', network)
+    assert "variant { Ok" in response
+    response = call("getCyclesRecipientsAdmin", "()", network)
+    assert 'principal "ryjl3-tyaaa-aaaaa-aaaba-cai"' in response and "enabled = true" in response
+    response = call("setCyclesRecipientEnabledAdmin", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; enabled = false }})", network)
+    assert "variant { Ok" in response
+    response = call("getCyclesRecipientsAdmin", "()", network)
+    assert "enabled = false" in response
+    response = call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
+    assert "variant { Ok" in response
+    response = call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
+    assert response == "(variant { Err = variant { InvalidId } })"
+
+
+def test__addCyclesRecipientAdmin_not_a_canister(network: str, identity_default: dict) -> None:
+    """A user principal is not a canister that can receive cycles."""
+    response = call("addCyclesRecipientAdmin", f'(record {{ recipient = variant {{ Canister = principal "{identity_default["principal"]}" }}; name = "test" }})', network)
+    assert "is not a canister that can receive cycles" in response
+
+
+def test__addCyclesRecipientAdmin_bad_subaccount(network: str, identity_default: dict) -> None:
+    """A cycles ledger subaccount must be 32 bytes."""
+    response = call("addCyclesRecipientAdmin", f'(record {{ recipient = variant {{ Account = record {{ owner = principal "{identity_default["principal"]}"; subaccount = opt blob "\\01" }} }}; name = "test" }})', network)
+    assert "A subaccount must be 32 bytes" in response
+
+
+def test__setCyclesRecipientAccessAdmin(network: str) -> None:
+    """Switch the access mode to Open and back to Whitelist."""
+    assert "variant { Ok" in call("setCyclesRecipientAccessAdmin", "(variant { Open })", network)
+    assert "variant { Ok" in call("setCyclesRecipientAccessAdmin", "(variant { Whitelist })", network)
+
+
+def test__togglePauseCyclesTopupAdmin(network: str) -> None:
+    """Toggling the pause flag twice restores it."""
+    first = call("togglePauseCyclesTopupAdmin", "()", network)
+    second = call("togglePauseCyclesTopupAdmin", "()", network)
+    assert "variant { Ok" in first and "variant { Ok" in second
+    assert ("true" in first) != ("true" in second)
+
+
+def test__setCyclesTopupLimitsAdmin(network: str) -> None:
+    """Limits must satisfy 0 < min <= max <= 100 ICP."""
+    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 0 : nat; maxE8s = 1 : nat })", network)
+    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 2 : nat; maxE8s = 1 : nat })", network)
+    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 1 : nat; maxE8s = 10_000_000_001 : nat })", network)
+    response = call("setCyclesTopupLimitsAdmin", "(record { minE8s = 10_000_000 : nat; maxE8s = 1_000_000_000 : nat })", network)
+    assert "variant { Ok" in response
+
+
+def test__topUpCyclesForAnyCanister_not_whitelisted(network: str) -> None:
+    """A canister that is not a registered cycles recipient is refused in Whitelist mode."""
+    response = call("topUpCyclesForAnyCanister", '(record { canisterAddress = "ryjl3-tyaaa-aaaaa-aaaba-cai"; paymentTransactionBlockId = 1 : nat64 })', network)
+    assert "is not whitelisted" in response
+
+
+def test__buyCycles_amount_out_of_range(network: str) -> None:
+    """buyCycles refuses an amount below the minimum before taking any payment."""
+    call("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})', network)
+    try:
+        response = call("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 1 : nat; fromSubaccount = null }})", network)
+        assert "The amount must be between" in response
+    finally:
+        call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
+
+
+def test__getCyclesTopupStats(network: str) -> None:
+    """The stats are public."""
+    response = call("getCyclesTopupStats", "()", network)
+    assert "variant { Ok = record {" in response and "cyclesSold" in response

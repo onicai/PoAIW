@@ -391,7 +391,7 @@ These confirm the new defenses fire and the existing ones still work. Run them a
 # Re-run any successful redeem from above with the same BLOCK
 dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent \
     "(record { mainerAgentAddress = \"$TARGET\"; paymentTransactionBlockId = $BLOCK : nat64 })"
-# expect: Err(Other("Already redeemd this transaction block"))
+# expect: Err(Other("Already redeemed payment block <BLOCK>"))
 ```
 
 ### Scenario 5 — Misdirection attempt rejected (ungated)
@@ -448,6 +448,98 @@ dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent \
 dfx --identity anonymous canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent \
     "(record { mainerAgentAddress = \"$TARGET_MAINER\"; paymentTransactionBlockId = $BLOCK : nat64 })"
 # expect: Err(Unauthorized)
+```
+
+---
+
+## Cycles for dApps
+
+Any dApp can buy cycles from GameState for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). GameState converts the ICP with the CMC, keeps `protocolOperationFeesCut` of it for the protocol, and delivers the rest. Cycles sold this way get no bonus and never draw down GameState's own balance.
+
+Two ways to pay:
+
+| Flow                        | Payment                                                   | Recipient               | Memo                                      |
+|-----------------------------|-----------------------------------------------------------|-------------------------|-------------------------------------------|
+| `topUpCyclesForAnyCanister` | `icrc1_transfer` to GameState, then redeem the block      | `#Canister` only        | required: `[0xAD] ++ canister bytes`      |
+| `buyCycles`                 | `icrc2_approve` GameState for amount + fee, then one call | `#Canister`, `#Account` | set by GameState: `[0xAE] ++ owner bytes` |
+
+`topUpCyclesForAnyCanister` with the address of a mAIner takes exactly the `topUpCyclesForAnyMainerAgent` path.
+
+Admin settings (controller only):
+
+| Endpoint                         | Effect                                                                                       | Default      |
+|----------------------------------|----------------------------------------------------------------------------------------------|--------------|
+| `togglePauseCyclesTopupAdmin`    | Pause switch, on top of `PAUSE_PROTOCOL`                                                     | paused       |
+| `setCyclesRecipientAccessAdmin`  | `#Whitelist`: only enabled registry entries. `#Open`: any recipient, except disabled entries | `#Whitelist` |
+| `addCyclesRecipientAdmin`        | Add (or rename) a recipient, enabled                                                         |              |
+| `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient                                                                |              |
+| `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
+| `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
+| `setCyclesTopupLimitsAdmin`      | Amount per top-up, `0 < minE8s <= maxE8s <= 100 ICP`                                         | 0.1 - 10 ICP |
+
+Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused) and `getCyclesTopupStats()`.
+
+A delivery that fails is kept for `retryTopUpDeliveryAdmin` (see `getTopUpDeliveriesAdmin`), the same as for mAIner top-ups.
+
+### Scenario 8 — Whitelisted canister, block flow
+
+```bash
+RECIPIENT="<a canister you control>"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" addCyclesRecipientAdmin "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; name = \"test\" })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" quoteCycles "(10_000_000 : nat)"
+
+# pay_topup binds the memo to any canister, not only to mAIners
+BLOCK=$(pay_topup "$RECIPIENT")
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyCanister "(record { canisterAddress = \"$RECIPIENT\"; paymentTransactionBlockId = $BLOCK : nat64 })"
+# expect: Ok with cyclesAdded close to the quote; the recipient's balance went up by cyclesAdded
+```
+
+### Scenario 9 — Whitelisted canister, `buyCycles`
+
+```bash
+GS_PRINCIPAL="$SUBNET_0_1_GAMESTATE"
+dfx canister --ic call ryjl3-tyaaa-aaaaa-aaaba-cai icrc2_approve "(record { spender = record { owner = principal \"$GS_PRINCIPAL\" }; amount = 10_010_000 : nat })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+# expect: Ok with cyclesAdded and paymentTransactionBlockId
+
+# The buyCycles block can't be redeemed again through the block flow
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyCanister "(record { canisterAddress = \"$RECIPIENT\"; paymentTransactionBlockId = <that block> : nat64 })"
+# expect: Err(Other("Already redeemed payment block <block>"))
+```
+
+### Scenario 10 — Cycles ledger account, `buyCycles`
+
+```bash
+OWNER="$(dfx identity get-principal)"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" addCyclesRecipientAdmin "(record { recipient = variant { Account = record { owner = principal \"$OWNER\"; subaccount = null } }; name = \"test\" })"
+dfx canister --ic call ryjl3-tyaaa-aaaaa-aaaba-cai icrc2_approve "(record { spender = record { owner = principal \"$GS_PRINCIPAL\" }; amount = 10_010_000 : nat })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Account = record { owner = principal \"$OWNER\"; subaccount = null } }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+dfx cycles --ic balance
+# expect: Ok, and the cycles ledger balance went up by cyclesAdded
+```
+
+### Scenario 11 — Refused before any payment is taken
+
+```bash
+# Not whitelisted
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyCanister "(record { canisterAddress = \"<another canister>\"; paymentTransactionBlockId = 1 : nat64 })"
+# expect: Err(Other("Cycles recipient c:<another canister> is not whitelisted"))
+
+# A canister id that doesn't exist (after setCyclesRecipientAccessAdmin(variant { Open }))
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"<unused canister id>\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+# expect: Err(Other("Canister <id> can't receive cycles: ...")), and no ICP was pulled
+
+# Amount out of range
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 1 : nat; fromSubaccount = null })"
+# expect: Err(Other("The amount must be between ..."))
+```
+
+### Scenario 12 — Two parallel redeems of one block
+
+```bash
+BLOCK=$(pay_topup "$RECIPIENT")
+for i in 1 2; do dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyCanister "(record { canisterAddress = \"$RECIPIENT\"; paymentTransactionBlockId = $BLOCK : nat64 })" & done; wait
+# expect: exactly one Ok; the other is Err "is being redeemed right now" or "Already redeemed"
 ```
 
 ---

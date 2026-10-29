@@ -8,6 +8,7 @@ import Prelude "mo:base/Prelude";
 import TokenLedger "./icp-ledger-interface";
 import CMC "./cycles-minting-canister-interface";
 import LiquidityPool "./icpswap-liquidity-pool-interface";
+import CyclesLedger "./cycles-ledger-interface";
 
 module Types {
     //-------------------------------------------------------------------------
@@ -531,6 +532,89 @@ module Types {
     public type RedeemedForOptions = {
         #MainerCreation : MainerAgentCanisterType;
         #MainerTopUp : CanisterAddress;
+        #CyclesTopUp : CyclesRecipient;
+    };
+
+    // Where GameState sends the cycles a dApp buys: straight into a canister, or into an
+    // account on the cycles ledger
+    public type CyclesRecipient = {
+        #Canister : Principal;
+        #Account : CyclesLedger.Account;
+    };
+
+    public type CyclesRecipientAccess = {
+        #Whitelist; // only enabled recipients in the registry
+        #Open; // any recipient, except disabled ones in the registry
+    };
+
+    public type CyclesRecipientEntry = {
+        recipient : CyclesRecipient;
+        name : Text;
+        enabled : Bool;
+        addedAt : Nat64;
+    };
+
+    public type CyclesRecipientInput = {
+        recipient : CyclesRecipient;
+        name : Text;
+    };
+
+    public type CyclesRecipientEnabledInput = {
+        recipient : CyclesRecipient;
+        enabled : Bool;
+    };
+
+    public type CyclesRecipientsResult = Result<[CyclesRecipientEntry], ApiError>;
+
+    public type CyclesTopupLimitsInput = {
+        minE8s : Nat;
+        maxE8s : Nat;
+    };
+
+    public type CanisterTopUpInput = {
+        paymentTransactionBlockId : Nat64;
+        canisterAddress : Text;
+    };
+
+    public type CanisterTopUpRecord = {
+        cyclesAdded : Nat;
+        canisterAddress : Text;
+    };
+
+    public type CanisterTopUpResult = Result<CanisterTopUpRecord, ApiError>;
+
+    // buyCycles pulls amountE8s from the caller's account with icrc2_transfer_from, so the caller
+    // first approves GameState for amountE8s plus the ledger fee
+    public type BuyCyclesInput = {
+        recipient : CyclesRecipient;
+        amountE8s : Nat;
+        fromSubaccount : ?Blob;
+    };
+
+    public type BuyCyclesRecord = {
+        cyclesAdded : Nat;
+        paymentTransactionBlockId : Nat64;
+    };
+
+    public type BuyCyclesResult = Result<BuyCyclesRecord, ApiError>;
+
+    public type CyclesQuote = {
+        estimatedCycles : Nat;
+        feePercent : Nat;
+        xdrPermyriadPerIcp : Nat64;
+        rateTimestampSeconds : Nat64;
+        minE8s : Nat;
+        maxE8s : Nat;
+        access : CyclesRecipientAccess;
+        paused : Bool;
+    };
+
+    public type CyclesQuoteResult = Result<CyclesQuote, ApiError>;
+
+    public type CyclesTopupStats = {
+        topUps : Nat;
+        icpPaidE8s : Nat;
+        cyclesSold : Nat;
     };
 
     public type HandleIncomingFundsRecord = {
@@ -566,6 +650,7 @@ module Types {
 
     public type TopUpDeliveryTarget = {
         #Mainer : CanisterAddress;
+        #Cycles : CyclesRecipient;
     };
 
     public type TopUpDeliveryStatus = {
@@ -1596,6 +1681,10 @@ module Types {
     // Cycles Minting Canister
     public let CYCLES_MINTING_CANISTER_ID = "rkp4c-7iaaa-aaaaa-aaaca-cai";
     public let CyclesMintingCanister_Actor : CMC.CYCLES_MINTING_CANISTER = actor (CYCLES_MINTING_CANISTER_ID);
+
+    // Cycles Ledger
+    public let CYCLES_LEDGER_CANISTER_ID = "um5iw-rqaaa-aaaaq-qaaba-cai";
+    public let CyclesLedger_Actor : CyclesLedger.CYCLES_LEDGER = actor (CYCLES_LEDGER_CANISTER_ID);
 
     //-------------------------------------------------------------------------
     // Daily Metrics Types for API Canister

@@ -16,6 +16,7 @@ import Order "mo:base/Order";
 import Error "mo:base/Error";
 import Hash "mo:base/Hash";
 import Array "mo:base/Array";
+import Char "mo:base/Char";
 import { setTimer; recurringTimer } = "mo:base/Timer";
 import Timer "mo:base/Timer";
 
@@ -267,6 +268,12 @@ persistent actor class GameStateCanister() = this {
     transient let ICP_LEDGER_ACTOR : TokenLedger.TOKEN_LEDGER = Types.IcpLedger_Actor;
 
     transient let CMC_ACTOR : CMC.CYCLES_MINTING_CANISTER = Types.CyclesMintingCanister_Actor;
+    transient let CYCLES_LEDGER_ACTOR = Types.CyclesLedger_Actor;
+
+    // 1 XDR buys 1T cycles; the CMC rate is in permyriad (1/10000) XDR per ICP
+    private func icpToCycles(e8s : Nat, xdrPermyriadPerIcp : Nat64) : Nat {
+        e8s * Nat64.toNat(xdrPermyriadPerIcp) * Constants.CYCLES_TRILLION / (10_000 * 100_000_000);
+    };
 
     public shared (msg) func setTokenLedgerCanisterId(_token_ledger_canister_id : Text) : async Types.AuthRecordResult {
         if (Principal.isAnonymous(msg.caller)) {
@@ -1355,7 +1362,9 @@ persistent actor class GameStateCanister() = this {
     // #MainerCreation, so the "+X% bonus cycles" the purchase screen advertises was never
     // delivered - see PR #156, which pays that back for the 2026-08-09 auction buyers.
     //
-    // The first arm covers every variant of RedeemedForOptions today, so the `case (_)` below
+    // Cycles sold to dApps (#CyclesTopUp) get no bonus.
+    //
+    // The first two arms cover every variant of RedeemedForOptions today, so the `case (_)` below
     // is currently unreachable and moc flags it with "M0146 this pattern is never matched".
     // That warning is the signal that coverage is complete - if it ever disappears, a new
     // variant is falling through and silently getting no bonus, so log loudly there.
@@ -1371,6 +1380,9 @@ persistent actor class GameStateCanister() = this {
                 let percent = effectiveBonusCyclesTopupInPercent();
                 let bonusCycles : Nat = cycles * percent / 100;
                 return cycles + bonusCycles;
+            };
+            case (#CyclesTopUp(_)) {
+                return cycles;
             };
             case (_) {
                 D.print("GameState: applyMainerTopupBonus - WARNING: no bonus applied, unhandled redeemedFor variant: " # debug_show(redeemedFor));
@@ -4835,8 +4847,8 @@ persistent actor class GameStateCanister() = this {
         #Other("Payment block " # Nat64.toText(paymentTransactionBlockId) # " is redeemed, but handling the payment failed. Please contact support.");
     };
 
-    private func deliveryFailedError(mainerAddress : Text, error : Types.ApiError) : Types.ApiError {
-        #Other("Payment received, but delivering the cycles to mAIner " # mainerAddress # " failed. It is recorded for a retry by an admin: " # debug_show(error));
+    private func deliveryFailedError(targetLabel : Text, error : Types.ApiError) : Types.ApiError {
+        #Other("Payment received, but delivering the cycles to " # targetLabel # " failed. It is recorded for a retry by an admin: " # debug_show(error));
     };
 
     // Paid top-ups whose delivery is pending or failed, keyed by topUpDeliveryKey
@@ -4889,12 +4901,12 @@ persistent actor class GameStateCanister() = this {
 
     // Records a paid top-up as #Pending, then delivers its cycles. A failed delivery stays in
     // topUpDeliveriesStorage, for retryTopUpDeliveryAdmin.
-    private func deliverMainerTopUp(paymentLedger : Types.PaymentLedger, paymentTransactionBlockId : Nat64, mainerAddress : Text, cycles : Nat) : async* Types.AddCyclesResult {
+    private func deliverPaidTopUp(paymentLedger : Types.PaymentLedger, paymentTransactionBlockId : Nat64, target : Types.TopUpDeliveryTarget, cycles : Nat) : async* Types.AddCyclesResult {
         let now = Nat64.fromNat(Int.abs(Time.now()));
         let delivery : Types.TopUpDelivery = {
             paymentLedger;
             paymentTransactionBlockId;
-            target = #Mainer(mainerAddress);
+            target;
             cyclesOwed = cycles;
             createdAt = now;
             updatedAt = now;
@@ -4909,6 +4921,7 @@ persistent actor class GameStateCanister() = this {
         topUpDeliveriesStorage.put(key, { delivery with status = #Pending; updatedAt = Nat64.fromNat(Int.abs(Time.now())) });
         let { result; delivered } = switch (delivery.target) {
             case (#Mainer(mainerAddress)) { await* deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
+            case (#Cycles(recipient)) { await* deliverCycles(recipient, delivery.cyclesOwed) };
         };
         switch (result) {
             case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
@@ -5153,6 +5166,10 @@ persistent actor class GameStateCanister() = this {
                     amountToConvert := 0;
                 };
             };
+            case (#CyclesTopUp(_)) {
+                // Always minted by the CMC: cycles sold to dApps never draw down GameState's own balance
+                amountToConvert := amountForMainer;
+            };
             case (_) { return #Err(#Other("Unsupported")); }
         };
         D.print("GameState: handleIncomingFunds - amountToKeep: "# debug_show(amountToKeep));
@@ -5236,12 +5253,7 @@ persistent actor class GameStateCanister() = this {
             // Extract the conversion rate
             let xdrPermyriadPerIcp = queryResult.data.xdr_permyriad_per_icp;
             D.print("GameState: handleIncomingFunds - no conversion necessary, xdrPermyriadPerIcp: "# debug_show(xdrPermyriadPerIcp));
-            // Constants
-            let CYCLES_PER_XDR : Nat = 1 * Constants.CYCLES_TRILLION; // 1 trillion cycles per XDR
-            D.print("GameState: handleIncomingFunds - no conversion necessary, CYCLES_PER_XDR: "# debug_show(CYCLES_PER_XDR));
-            let E8S_PER_ICP : Nat = 100_000_000; // 10^8 e8s per ICP
-            // Calculate cycles
-            let cycles : Nat = (icpAmount * Nat64.toNat(xdrPermyriadPerIcp) * CYCLES_PER_XDR) / (10_000 * E8S_PER_ICP); // Where 10_000 is to convert from permyriad (1/10000 of a unit)
+            let cycles : Nat = icpToCycles(icpAmount, xdrPermyriadPerIcp);
             D.print("GameState: handleIncomingFunds - no conversion necessary, cycles: "# debug_show(cycles));
 
             // Bonus only when existing GameState cycles balance is used (amountToConvert = 0 above).
@@ -5390,12 +5402,7 @@ persistent actor class GameStateCanister() = this {
             // Extract the conversion rate
             let xdrPermyriadPerIcp = queryResult.data.xdr_permyriad_per_icp;
             D.print("GameState: whitelistHandleIncomingFunds - no conversion necessary, xdrPermyriadPerIcp: "# debug_show(xdrPermyriadPerIcp));
-            // Constants
-            let CYCLES_PER_XDR : Nat = 1 * Constants.CYCLES_TRILLION; // 1 trillion cycles per XDR
-            D.print("GameState: whitelistHandleIncomingFunds - no conversion necessary, CYCLES_PER_XDR: "# debug_show(CYCLES_PER_XDR));
-            let E8S_PER_ICP : Nat = 100_000_000; // 10^8 e8s per ICP
-            // Calculate cycles
-            let cycles : Nat = (icpAmount * Nat64.toNat(xdrPermyriadPerIcp) * CYCLES_PER_XDR) / (10_000 * E8S_PER_ICP); // Where 10_000 is to convert from permyriad (1/10000 of a unit)
+            let cycles : Nat = icpToCycles(icpAmount, xdrPermyriadPerIcp);
             D.print("GameState: whitelistHandleIncomingFunds - no conversion necessary, cycles: "# debug_show(cycles));
             
             let cyclesForMainer : Nat = applyMainerTopupBonus(cycles, transactionEntry.redeemedFor, true);
@@ -5538,6 +5545,12 @@ persistent actor class GameStateCanister() = this {
                                     };
                                     case (_) { return #Err(#Other("Unsupported")); }
                                 };                             
+                            };
+                            case (#CyclesTopUp(recipient)) {
+                                switch (checkBoundMemo(retrievedTransaction.icrc1_memo, ?cyclesRecipientOwner(recipient), "cycles recipient " # cyclesRecipientKey(recipient), requireBoundMemo, blockIdText)) {
+                                    case (?error) { return #Err(error); };
+                                    case (null) {};
+                                };
                             };
                             case (#MainerTopUp(targetAddress)) {
                                 D.print("GameState: verifyIncomingPayment - #MainerTopUp targetAddress: " # targetAddress);
@@ -7529,10 +7542,14 @@ persistent actor class GameStateCanister() = this {
     // no ownership check, no owner-scoped lookup. Double-spend protection still
     // applies via reserveBlock, and redeemBlock before the funds are handled.
     public shared (msg) func topUpCyclesForAnyMainerAgent(mainerTopUpInfo : Types.MainerAgentTopUpByAddressInput) : async Types.TopUpResult {
-        if (Principal.isAnonymous(msg.caller)) {
+        await* topUpAnyMainerAgent(msg.caller, mainerTopUpInfo);
+    };
+
+    private func topUpAnyMainerAgent(caller : Principal, mainerTopUpInfo : Types.MainerAgentTopUpByAddressInput) : async* Types.TopUpResult {
+        if (Principal.isAnonymous(caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
         D.print("GameState: topUpCyclesForAnyMainerAgent - mainerTopUpInfo: "# debug_show(mainerTopUpInfo));
@@ -7561,7 +7578,7 @@ persistent actor class GameStateCanister() = this {
                         case (_) { return #Err(#Other("Unsupported")); }
                     };
                     switch (await processTopUpCyclesForMainer({
-                        caller = msg.caller;
+                        caller;
                         paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                         mainerEntry;
                         requireBoundMemo = true;
@@ -7580,6 +7597,418 @@ persistent actor class GameStateCanister() = this {
         } finally {
             releaseBlock(#ICP, transactionToVerify);
         };
+    };
+
+    // ---------------------------------------------------------------------------------------
+    // Cycles for dApps: any dApp pays ICP and GameState sends the cycles, minus
+    // protocolOperationFeesCut, to a canister or to a cycles ledger account.
+
+    var CYCLES_RECIPIENT_ACCESS : Types.CyclesRecipientAccess = #Whitelist;
+    var PAUSE_CYCLES_TOPUP : Bool = true;
+    var MIN_CYCLES_TOPUP_E8S : Nat = 10_000_000; // 0.1 ICP
+    var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
+    // The treasury and team disbursements refuse amounts above 10 and 100 ICP
+    transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = 100 * 100_000_000;
+
+    var cyclesTopupStats : Types.CyclesTopupStats = { topUps = 0; icpPaidE8s = 0; cyclesSold = 0 };
+
+    var cyclesRecipientsStorageStable : [(Text, Types.CyclesRecipientEntry)] = [];
+    transient var cyclesRecipientsStorage : HashMap.HashMap<Text, Types.CyclesRecipientEntry> = HashMap.HashMap(0, Text.equal, Text.hash);
+
+    private func toHex(bytes : Blob) : Text {
+        let digits = Iter.toArray(Text.toIter("0123456789abcdef"));
+        var hex = "";
+        for (byte in bytes.vals()) {
+            let n = Nat8.toNat(byte);
+            hex := hex # Char.toText(digits[n / 16]) # Char.toText(digits[n % 16]);
+        };
+        return hex;
+    };
+
+    // A null subaccount and 32 zero bytes are the same account, so they share a key
+    private func cyclesRecipientKey(recipient : Types.CyclesRecipient) : Text {
+        switch (recipient) {
+            case (#Canister(canisterId)) { "c:" # Principal.toText(canisterId) };
+            case (#Account({ owner; subaccount })) {
+                let subaccountHex = switch (subaccount) {
+                    case (null) { "" };
+                    case (?bytes) {
+                        if (Array.filter<Nat8>(Blob.toArray(bytes), func(b : Nat8) : Bool { b != 0 }).size() == 0) { "" } else { toHex(bytes) };
+                    };
+                };
+                "a:" # Principal.toText(owner) # ":" # subaccountHex;
+            };
+        };
+    };
+
+    private func cyclesRecipientOwner(recipient : Types.CyclesRecipient) : Principal {
+        switch (recipient) {
+            case (#Canister(canisterId)) { canisterId };
+            case (#Account({ owner })) { owner };
+        };
+    };
+
+    private func checkCyclesRecipientShape(recipient : Types.CyclesRecipient) : ?Types.ApiError {
+        switch (recipient) {
+            case (#Canister(canisterId)) {
+                // A canister id is 10 bytes ending in 0x01; this also rules out the anonymous principal and aaaaa-aa
+                let bytes = Blob.toArray(Principal.toBlob(canisterId));
+                if (bytes.size() != 10 or bytes[9] != 0x01 or Principal.equal(canisterId, Principal.fromActor(this))) {
+                    return ?#Other(Principal.toText(canisterId) # " is not a canister that can receive cycles");
+                };
+            };
+            case (#Account({ owner; subaccount })) {
+                if (Principal.isAnonymous(owner)) {
+                    return ?#Other("The anonymous principal can't own a cycles ledger account");
+                };
+                switch (subaccount) {
+                    case (?bytes) {
+                        if (bytes.size() != 32) {
+                            return ?#Other("A subaccount must be 32 bytes");
+                        };
+                    };
+                    case (null) {};
+                };
+            };
+        };
+        return null;
+    };
+
+    private func checkCyclesRecipient(recipient : Types.CyclesRecipient) : ?Types.ApiError {
+        switch (checkCyclesRecipientShape(recipient)) {
+            case (?error) { return ?error; };
+            case (null) {};
+        };
+        let key = cyclesRecipientKey(recipient);
+        switch (cyclesRecipientsStorage.get(key), CYCLES_RECIPIENT_ACCESS) {
+            case (?entry, _) {
+                if (not entry.enabled) {
+                    return ?#Other("Cycles recipient " # key # " is disabled");
+                };
+            };
+            case (null, #Whitelist) {
+                return ?#Other("Cycles recipient " # key # " is not whitelisted");
+            };
+            case (null, #Open) {};
+        };
+        return null;
+    };
+
+    private func checkCyclesTopup(caller : Principal, recipient : Types.CyclesRecipient) : ?Types.ApiError {
+        if ((PAUSE_PROTOCOL or PAUSE_CYCLES_TOPUP) and not Principal.isController(caller)) {
+            return ?#Other("Cycles top-ups are currently paused");
+        };
+        return checkCyclesRecipient(recipient);
+    };
+
+    private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > MAX_CYCLES_TOPUP_E8S) {
+            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(MAX_CYCLES_TOPUP_E8S) # " e8s");
+        };
+        return null;
+    };
+
+    // Before any payment is taken: a canister that doesn't exist rejects a deposit of 0 cycles
+    private func probeCyclesRecipient(recipient : Types.CyclesRecipient) : async* ?Types.ApiError {
+        switch (recipient) {
+            case (#Canister(canisterId)) {
+                try {
+                    await IC0.deposit_cycles({ canister_id = canisterId });
+                } catch (e) {
+                    return ?#Other("Canister " # Principal.toText(canisterId) # " can't receive cycles: " # Error.message(e));
+                };
+            };
+            case (#Account(_)) {};
+        };
+        return null;
+    };
+
+    // delivered: the cycles that arrived. A rejected call refunds its cycles.
+    private func deliverCycles(recipient : Types.CyclesRecipient, cycles : Nat) : async* { result : Types.AddCyclesResult; delivered : Nat } {
+        try {
+            switch (recipient) {
+                case (#Canister(canisterId)) {
+                    Cycles.add<system>(cycles);
+                    await IC0.deposit_cycles({ canister_id = canisterId });
+                };
+                case (#Account(account)) {
+                    Cycles.add<system>(cycles);
+                    ignore await CYCLES_LEDGER_ACTOR.deposit({ to = account; memo = null });
+                };
+            };
+            return { result = #Ok({ added = true; amount = cycles }); delivered = cycles };
+        } catch (e) {
+            return { result = #Err(#Other(Error.message(e))); delivered = 0 };
+        };
+    };
+
+    // Redeems the verified payment, converts it to cycles with the CMC and delivers them.
+    // async*, so the redeem happens in the caller's message, before any other await.
+    private func processCyclesTopUp(paymentEntry : Types.RedeemedTransactionBlock, recipient : Types.CyclesRecipient) : async* Types.Result<Nat, Types.ApiError> {
+        if (not redeemBlock(#ICP, paymentEntry)) {
+            return #Err(#Other("Already redeemed payment block " # Nat64.toText(paymentEntry.paymentTransactionBlockId)));
+        };
+        switch (await handleIncomingFunds(paymentEntry)) {
+            case (#Err(error)) {
+                D.print("GameState: processCyclesTopUp - handleIncomingFunds error: " # debug_show(error));
+                return #Err(paymentHandlingFailedError(paymentEntry.paymentTransactionBlockId));
+            };
+            case (#Ok(handleResult)) {
+                cyclesTopupStats := {
+                    topUps = cyclesTopupStats.topUps + 1;
+                    icpPaidE8s = cyclesTopupStats.icpPaidE8s + paymentEntry.amount;
+                    cyclesSold = cyclesTopupStats.cyclesSold + handleResult.cyclesForMainer;
+                };
+                switch (await* deliverPaidTopUp(#ICP, paymentEntry.paymentTransactionBlockId, #Cycles(recipient), handleResult.cyclesForMainer)) {
+                    case (#Ok(_)) { return #Ok(handleResult.cyclesForMainer); };
+                    case (#Err(error)) { return #Err(deliveryFailedError("cycles recipient " # cyclesRecipientKey(recipient), error)); };
+                };
+            };
+        };
+    };
+
+    // Tops up any canister with a paid ICP block, like topUpCyclesForAnyMainerAgent does for mAIners.
+    // A mAIner takes exactly the topUpCyclesForAnyMainerAgent path. Any other canister must be a
+    // cycles recipient (CYCLES_RECIPIENT_ACCESS), and the payment memo must bind to it.
+    public shared (msg) func topUpCyclesForAnyCanister(topUpInput : Types.CanisterTopUpInput) : async Types.CanisterTopUpResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (getMainerAgentCanister(topUpInput.canisterAddress)) {
+            case (?_) {
+                switch (await* topUpAnyMainerAgent(msg.caller, { paymentTransactionBlockId = topUpInput.paymentTransactionBlockId; mainerAgentAddress = topUpInput.canisterAddress })) {
+                    case (#Ok(result)) { return #Ok({ cyclesAdded = result.cyclesAdded; canisterAddress = result.mainerAgentAddress }); };
+                    case (#Err(error)) { return #Err(error); };
+                };
+            };
+            case (null) {};
+        };
+
+        let recipient : Types.CyclesRecipient = #Canister(Principal.fromText(topUpInput.canisterAddress));
+        switch (checkCyclesTopup(msg.caller, recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        let transactionToVerify = topUpInput.paymentTransactionBlockId;
+        switch (reserveBlock(#ICP, transactionToVerify)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        try {
+            let paymentEntry : Types.RedeemedTransactionBlock = {
+                paymentTransactionBlockId = transactionToVerify;
+                creationTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+                redeemedBy = msg.caller;
+                redeemedFor = #CyclesTopUp(recipient);
+                amount = 0; // set below, once verified
+            };
+            let amountPaid = switch (await verifyIncomingPayment(paymentEntry, true, false)) {
+                case (#Err(error)) { return #Err(error); };
+                case (#Ok(verification)) {
+                    if (not verification.verified) {
+                        return #Err(#Other("Payment couldn't be verified"));
+                    };
+                    verification.amountPaid;
+                };
+            };
+            switch (checkCyclesTopupAmount(amountPaid)) {
+                case (?error) { return #Err(error); };
+                case (null) {};
+            };
+            switch (await* probeCyclesRecipient(recipient)) {
+                case (?error) { return #Err(error); };
+                case (null) {};
+            };
+            switch (await* processCyclesTopUp({ paymentEntry with amount = amountPaid }, recipient)) {
+                case (#Ok(cyclesAdded)) { return #Ok({ cyclesAdded; canisterAddress = topUpInput.canisterAddress }); };
+                case (#Err(error)) { return #Err(error); };
+            };
+        } finally {
+            releaseBlock(#ICP, transactionToVerify);
+        };
+    };
+
+    // First byte of the icrc1_memo of a buyCycles payment, followed by the recipient's owner
+    transient let MEMO_BUY_CYCLES_MARKER : Nat8 = 0xAE;
+
+    // One call: pulls amountE8s with icrc2_transfer_from, then delivers the cycles. The caller
+    // first approves GameState for amountE8s plus the ICP ledger fee.
+    public shared (msg) func buyCycles(buyInput : Types.BuyCyclesInput) : async Types.BuyCyclesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (checkCyclesTopup(msg.caller, buyInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        switch (checkCyclesTopupAmount(buyInput.amountE8s)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        switch (await* probeCyclesRecipient(buyInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        let memo = Blob.fromArray(Array.append<Nat8>([MEMO_BUY_CYCLES_MARKER], Blob.toArray(Principal.toBlob(cyclesRecipientOwner(buyInput.recipient)))));
+        let transferResult = await ICP_LEDGER_ACTOR.icrc2_transfer_from({
+            from = { owner = msg.caller; subaccount = buyInput.fromSubaccount };
+            to = { owner = Principal.fromActor(this); subaccount = null };
+            amount = buyInput.amountE8s;
+            fee = null;
+            memo = ?memo;
+            created_at_time = null;
+            spender_subaccount = null;
+        });
+        let paymentTransactionBlockId = switch (transferResult) {
+            case (#Err(error)) { return #Err(#Other("Payment failed: " # debug_show(error))); };
+            case (#Ok(blockIndex)) { Nat64.fromNat(blockIndex) };
+        };
+        let paymentEntry : Types.RedeemedTransactionBlock = {
+            paymentTransactionBlockId;
+            creationTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+            redeemedBy = msg.caller;
+            redeemedFor = #CyclesTopUp(buyInput.recipient);
+            amount = buyInput.amountE8s;
+        };
+        switch (await* processCyclesTopUp(paymentEntry, buyInput.recipient)) {
+            case (#Ok(cyclesAdded)) { return #Ok({ cyclesAdded; paymentTransactionBlockId }); };
+            case (#Err(error)) { return #Err(error); };
+        };
+    };
+
+    // The ICP/XDR rate for quoteCycles, refreshed from the CMC every 10 minutes
+    var icpXdrRate : CMC.IcpXdrConversionRate = { xdr_permyriad_per_icp = 0; timestamp_seconds = 0 };
+
+    private func refreshIcpXdrRate() : async () {
+        try {
+            icpXdrRate := (await CMC_ACTOR.get_icp_xdr_conversion_rate()).data;
+        } catch (e) {
+            D.print("GameState: refreshIcpXdrRate - " # Error.message(e));
+        };
+    };
+
+    // Timers don't survive an upgrade, and transient fields are initialized again after one
+    transient let _icpXdrRateFirstTimer = Timer.setTimer<system>(#seconds 0, refreshIcpXdrRate);
+    transient let _icpXdrRateTimer = Timer.recurringTimer<system>(#seconds 600, refreshIcpXdrRate);
+
+    public query func quoteCycles(amountE8s : Nat) : async Types.CyclesQuoteResult {
+        if (icpXdrRate.xdr_permyriad_per_icp == 0) {
+            return #Err(#Other("No ICP/XDR rate yet"));
+        };
+        return #Ok({
+            estimatedCycles = icpToCycles(amountE8s - amountE8s * protocolOperationFeesCut / 100, icpXdrRate.xdr_permyriad_per_icp);
+            feePercent = protocolOperationFeesCut;
+            xdrPermyriadPerIcp = icpXdrRate.xdr_permyriad_per_icp;
+            rateTimestampSeconds = icpXdrRate.timestamp_seconds;
+            minE8s = MIN_CYCLES_TOPUP_E8S;
+            maxE8s = MAX_CYCLES_TOPUP_E8S;
+            access = CYCLES_RECIPIENT_ACCESS;
+            paused = PAUSE_PROTOCOL or PAUSE_CYCLES_TOPUP;
+        });
+    };
+
+    public query func getCyclesTopupStats() : async Types.Result<Types.CyclesTopupStats, Types.ApiError> {
+        return #Ok(cyclesTopupStats);
+    };
+
+    public shared (msg) func addCyclesRecipientAdmin(recipientInput : Types.CyclesRecipientInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (checkCyclesRecipientShape(recipientInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        let key = cyclesRecipientKey(recipientInput.recipient);
+        cyclesRecipientsStorage.put(key, {
+            recipient = recipientInput.recipient;
+            name = recipientInput.name;
+            enabled = true;
+            addedAt = Nat64.fromNat(Int.abs(Time.now()));
+        });
+        return #Ok({ auth = "You added cycles recipient " # key });
+    };
+
+    public shared (msg) func removeCyclesRecipientAdmin(recipient : Types.CyclesRecipient) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let key = cyclesRecipientKey(recipient);
+        switch (cyclesRecipientsStorage.remove(key)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?_) { return #Ok({ auth = "You removed cycles recipient " # key }); };
+        };
+    };
+
+    // A disabled recipient is refused in #Open mode too
+    public shared (msg) func setCyclesRecipientEnabledAdmin(enabledInput : Types.CyclesRecipientEnabledInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let key = cyclesRecipientKey(enabledInput.recipient);
+        switch (cyclesRecipientsStorage.get(key)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?entry) {
+                cyclesRecipientsStorage.put(key, { entry with enabled = enabledInput.enabled });
+                return #Ok({ auth = "You set cycles recipient " # key # " enabled to " # debug_show(enabledInput.enabled) });
+            };
+        };
+    };
+
+    public query (msg) func getCyclesRecipientsAdmin() : async Types.CyclesRecipientsResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(Iter.toArray(cyclesRecipientsStorage.vals()));
+    };
+
+    public shared (msg) func setCyclesRecipientAccessAdmin(access : Types.CyclesRecipientAccess) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        CYCLES_RECIPIENT_ACCESS := access;
+        return #Ok({ auth = "You set the cycles recipient access to " # debug_show(access) });
+    };
+
+    public shared (msg) func togglePauseCyclesTopupAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        PAUSE_CYCLES_TOPUP := not PAUSE_CYCLES_TOPUP;
+        return #Ok({ auth = "You set the cycles top-up pause flag to " # debug_show(PAUSE_CYCLES_TOPUP) });
+    };
+
+    public shared (msg) func setCyclesTopupLimitsAdmin(limits : Types.CyclesTopupLimitsInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (limits.minE8s == 0 or limits.minE8s > limits.maxE8s or limits.maxE8s > MAX_CYCLES_TOPUP_LIMIT_E8S) {
+            return #Err(#Other("Need 0 < minE8s <= maxE8s <= " # Nat.toText(MAX_CYCLES_TOPUP_LIMIT_E8S)));
+        };
+        MIN_CYCLES_TOPUP_E8S := limits.minE8s;
+        MAX_CYCLES_TOPUP_E8S := limits.maxE8s;
+        return #Ok({ auth = "You set the cycles top-up limits to " # debug_show(limits) });
     };
 
     // Shared post-gate logic for top-up endpoints: verify the ICP payment,
@@ -7638,14 +8067,14 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(handleResult)) {
                 D.print("GameState: processTopUpCyclesForMainer - handleResult: " # debug_show(handleResult));
                 // Credit mAIner agent with cycles (the user paid for)
-                switch (await* deliverMainerTopUp(#ICP, newTransactionEntry.paymentTransactionBlockId, mainerEntry.address, handleResult.cyclesForMainer)) {
+                switch (await* deliverPaidTopUp(#ICP, newTransactionEntry.paymentTransactionBlockId, #Mainer(mainerEntry.address), handleResult.cyclesForMainer)) {
                     case (#Ok(addCyclesResult)) {
                         D.print("GameState: processTopUpCyclesForMainer - addCyclesResult: " # debug_show(addCyclesResult));
                         return #Ok({ mainerEntry = mainerEntry; cyclesAdded = handleResult.cyclesForMainer; });
                     };
                     case (#Err(error)) {
                         D.print("GameState: processTopUpCyclesForMainer - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
-                        return #Err(deliveryFailedError(mainerEntry.address, error));
+                        return #Err(deliveryFailedError("mAIner " # mainerEntry.address, error));
                     };
                 };
             };
@@ -7835,14 +8264,14 @@ persistent actor class GameStateCanister() = this {
                                 case (#Ok(handleResult)) {
                                     D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResult: " # debug_show(handleResult));
                                     // Credit mAIner agent with cycles (the user paid for)
-                                    switch (await* deliverMainerTopUp(#FUNNAI, newTransactionEntry.paymentTransactionBlockId, userMainerEntry.address, handleResult.cyclesForMainer)) {
+                                    switch (await* deliverPaidTopUp(#FUNNAI, newTransactionEntry.paymentTransactionBlockId, #Mainer(userMainerEntry.address), handleResult.cyclesForMainer)) {
                                         case (#Ok(addCyclesResult)) {
                                             D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResult: " # debug_show(addCyclesResult));
                                             return #Ok(userMainerEntry);
                                         };
                                         case (#Err(error)) {
                                             D.print("GameState: topUpCyclesForMainerAgentWithFunnai - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
-                                            return #Err(deliveryFailedError(userMainerEntry.address, error));
+                                            return #Err(deliveryFailedError("mAIner " # userMainerEntry.address, error));
                                         };
                                     };
                                 };
@@ -9875,6 +10304,7 @@ persistent actor class GameStateCanister() = this {
         marketplaceSalesHistoryStable := Buffer.toArray(marketplaceSalesHistory);
         marketplaceMainerTransferFailuresStorageStable := Iter.toArray(marketplaceMainerTransferFailuresStorage.entries());
         topUpDeliveriesStorageStable := Iter.toArray(topUpDeliveriesStorage.entries());
+        cyclesRecipientsStorageStable := Iter.toArray(cyclesRecipientsStorage.entries());
     };
 
     system func postupgrade() {
@@ -9926,5 +10356,7 @@ persistent actor class GameStateCanister() = this {
         marketplaceMainerTransferFailuresStorageStable := [];
         topUpDeliveriesStorage := HashMap.fromIter(Iter.fromArray(topUpDeliveriesStorageStable), topUpDeliveriesStorageStable.size(), Text.equal, Text.hash);
         topUpDeliveriesStorageStable := [];
+        cyclesRecipientsStorage := HashMap.fromIter(Iter.fromArray(cyclesRecipientsStorageStable), cyclesRecipientsStorageStable.size(), Text.equal, Text.hash);
+        cyclesRecipientsStorageStable := [];
     };
 };
