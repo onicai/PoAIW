@@ -4873,18 +4873,29 @@ persistent actor class GameStateCanister() = this {
         };
         let key = topUpDeliveryKey(paymentLedger, transactionEntry.paymentTransactionBlockId);
         topUpDeliveriesStorage.put(key, delivery);
-        let result = await deliverCyclesToMainer(mainerAddress, cycles);
-        recordTopUpDeliveryResult(key, delivery, result);
-        return result;
+        return await* deliverTopUp(key, delivery);
     };
 
-    private func recordTopUpDeliveryResult(key : Text, delivery : Types.TopUpDelivery, result : Types.AddCyclesResult) {
-        switch (result) {
-            case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
-            case (#Err(error)) {
-                D.print("GameState: recordTopUpDeliveryResult - delivery failed, kept for retry: " # key # " " # debug_show(error));
-                topUpDeliveriesStorage.put(key, { delivery with updatedAt = Nat64.fromNat(Int.abs(Time.now())); status = #Failed(debug_show(error)) });
+    // Deliveries awaiting their delivery call right now, so a retry can't deliver them twice
+    transient var inFlightTopUpDeliveries : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
+
+    // async*, so the caller's checks and the in-flight mark happen in the same message
+    private func deliverTopUp(key : Text, delivery : Types.TopUpDelivery) : async* Types.AddCyclesResult {
+        inFlightTopUpDeliveries.put(key, ());
+        try {
+            let result = switch (delivery.target) {
+                case (#Mainer(mainerAddress)) { await deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
             };
+            switch (result) {
+                case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
+                case (#Err(error)) {
+                    D.print("GameState: deliverTopUp - delivery failed, kept for retry: " # key # " " # debug_show(error));
+                    topUpDeliveriesStorage.put(key, { delivery with updatedAt = Nat64.fromNat(Int.abs(Time.now())); status = #Failed(debug_show(error)) });
+                };
+            };
+            return result;
+        } finally {
+            inFlightTopUpDeliveries.delete(key);
         };
     };
 
@@ -4898,9 +4909,9 @@ persistent actor class GameStateCanister() = this {
         return #Ok(Iter.toArray(topUpDeliveriesStorage.vals()));
     };
 
-    // Delivers the cycles owed for a paid top-up whose delivery is pending or failed, without
-    // handling the payment again. A #Pending entry may have been delivered by a call whose
-    // response was lost (e.g. an upgrade while it was in flight): check the mAIner first.
+    // Delivers the cycles owed for a paid top-up whose delivery failed, without handling the
+    // payment again. A #Pending entry that is not in flight lost its response, e.g. in an upgrade:
+    // its cycles may have arrived, so check the mAIner before retrying it.
     public shared (msg) func retryTopUpDeliveryAdmin(retryInput : Types.RetryTopUpDeliveryInput) : async Types.AddCyclesResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
@@ -4909,16 +4920,12 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         let key = topUpDeliveryKey(retryInput.paymentLedger, retryInput.paymentTransactionBlockId);
-        // Removed before the await, so a concurrent retry finds nothing to deliver
-        switch (topUpDeliveriesStorage.remove(key)) {
+        if (inFlightTopUpDeliveries.get(key) != null) {
+            return #Err(#Other("The delivery for " # key # " is still in flight"));
+        };
+        switch (topUpDeliveriesStorage.get(key)) {
             case (null) { return #Err(#InvalidId); };
-            case (?delivery) {
-                let result = switch (delivery.target) {
-                    case (#Mainer(mainerAddress)) { await deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
-                };
-                recordTopUpDeliveryResult(key, delivery, result);
-                return result;
-            };
+            case (?delivery) { return await* deliverTopUp(key, delivery); };
         };
     };
 
