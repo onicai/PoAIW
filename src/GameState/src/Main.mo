@@ -5427,7 +5427,8 @@ persistent actor class GameStateCanister() = this {
     // Verify an incoming payment to the Protocol (e.g. for mAIner creation or top ups)
     private func verifyIncomingPayment(
         transactionEntry : Types.RedeemedTransactionBlock,
-        requireBoundMemo : Bool
+        requireBoundMemo : Bool,
+        requirePaidByCaller : Bool
     ) : async Types.VerifyPaymentResult {
         // Retrieve transaction from Ledger
             // https://dashboard.internetcomputer.org/canister/ryjl3-tyaaa-aaaaa-aaaba-cai
@@ -5472,6 +5473,9 @@ persistent actor class GameStateCanister() = this {
                         let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
                         if (transferDetails.spender != null) {
                             return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
+                        };
+                        if (requirePaidByCaller and Blob.notEqual(transferDetails.from, Principal.toLedgerAccount(transactionEntry.redeemedBy, null))) {
+                            return #Err(#Other("Payment block " # blockIdText # " was not paid from the caller's default account"));
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: verifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
@@ -5572,6 +5576,9 @@ persistent actor class GameStateCanister() = this {
                         let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
                         if (transferDetails.spender != null) {
                             return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
+                        };
+                        if (Blob.notEqual(transferDetails.from, Principal.toLedgerAccount(transactionEntry.redeemedBy, null))) {
+                            return #Err(#Other("Payment block " # blockIdText # " was not paid from the caller's default account"));
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: whitelistVerifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
@@ -5756,9 +5763,8 @@ persistent actor class GameStateCanister() = this {
                     D.print("GameState: createUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
 
                     // requireBoundMemo = false: #MainerCreation has no target canister yet at payment time,
-                    // so the binding doesn't apply. The check inside verifyIncomingPayment is gated on
-                    // #MainerTopUp anyway.
-                    let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                    // so the binding doesn't apply. The payer check is what protects the payment.
+                    let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false, true);
                     D.print("GameState: createUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
                     switch (verificationResponse) {
                         case (#Ok(verificationResult)) {
@@ -7477,6 +7483,7 @@ persistent actor class GameStateCanister() = this {
                                 paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                                 mainerEntry = userMainerEntry;
                                 requireBoundMemo = false; // PHASE 1: dual-accept legacy memos. Flip to true in Phase 2.
+                                requirePaidByCaller = true;
                             })) {
                                 case (#Ok(result)) { return #Ok(result.mainerEntry); };
                                 case (#Err(err)) { return #Err(err); };
@@ -7530,6 +7537,7 @@ persistent actor class GameStateCanister() = this {
                         paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                         mainerEntry;
                         requireBoundMemo = true;
+                        requirePaidByCaller = false; // anyone may pay for a top-up; the bound memo names its target
                     })) {
                         case (#Ok(result)) {
                             return #Ok({
@@ -7565,7 +7573,7 @@ persistent actor class GameStateCanister() = this {
             amount : Nat = amountPaid; // to be updated
         };
         D.print("GameState: processTopUpCyclesForMainer - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-        let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, input.requireBoundMemo);
+        let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, input.requireBoundMemo, input.requirePaidByCaller);
         D.print("GameState: processTopUpCyclesForMainer - verificationResponse: "# debug_show(verificationResponse));
         switch (verificationResponse) {
             case (#Ok(verificationResult)) {
@@ -7687,8 +7695,8 @@ persistent actor class GameStateCanister() = this {
                             D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
                             // requireBoundMemo = false: admin recovery path. The controller is manually
                             // completing a top-up (e.g. one stuck due to a legacy memo), so don't block
-                            // on the memo binding here.
-                            let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                            // on the memo binding here, nor on the payer, as the caller is the admin.
+                            let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false, false);
                             D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - verificationResponse: "# debug_show(verificationResponse));
                             switch (verificationResponse) {
                                 case (#Ok(verificationResult)) {

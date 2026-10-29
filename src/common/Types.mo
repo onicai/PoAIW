@@ -710,6 +710,9 @@ module Types {
         paymentTransactionBlockId : Nat64;
         mainerEntry : OfficialMainerAgentCanister;
         requireBoundMemo : Bool;
+        // The payment must come from the caller's default account, so nobody can redeem
+        // someone else's payment before they do
+        requirePaidByCaller : Bool;
     };
 
     // Internal result returned by GameState's processTopUpCyclesForMainer helper.
