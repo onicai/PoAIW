@@ -7741,10 +7741,10 @@ persistent actor class GameStateCanister() = this {
 
     // buyCycles checks this before it takes the payment
     private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s() or cyclesTopUpConvertE8s(amountE8s) == 0) {
-            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
+        if (amountE8s > maxCyclesTopupE8s()) {
+            return ?#Other("The amount must be at most " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
         };
-        return null;
+        return checkCyclesTopupMinimum(amountE8s);
     };
 
     // Before any payment is taken: a canister that doesn't exist rejects a deposit of 0 cycles

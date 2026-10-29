@@ -539,7 +539,7 @@ dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = 
 
 # Amount out of range (buyCycles only)
 dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 1 : nat; fromSubaccount = null })"
-# expect: Err(Other("The amount must be between ..."))
+# expect: Err(Other("The amount must be at least ..."))
 ```
 
 ### Scenario 12 — Two parallel redeems of one block

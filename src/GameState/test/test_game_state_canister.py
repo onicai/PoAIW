@@ -3017,7 +3017,7 @@ def test__buyCycles_amount_out_of_range(network: str) -> None:
     call("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})', network)
     try:
         response = call("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 1 : nat; fromSubaccount = null }})", network)
-        assert "The amount must be between" in response
+        assert "The amount must be at least" in response
     finally:
         call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
 
