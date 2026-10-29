@@ -7904,9 +7904,6 @@ persistent actor class GameStateCanister() = this {
     var icpXdrRate : CMC.IcpXdrConversionRate = { xdr_permyriad_per_icp = 0; timestamp_seconds = 0 };
 
     private func refreshIcpXdrRate() : async () {
-        if (PAUSE_CYCLES_TOPUP) {
-            return;
-        };
         try {
             icpXdrRate := (await CMC_ACTOR.get_icp_xdr_conversion_rate()).data;
         } catch (e) {
@@ -7914,9 +7911,19 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Timers don't survive an upgrade, and transient fields are initialized again after one
-    transient let _icpXdrRateFirstTimer = Timer.setTimer<system>(#seconds 0, refreshIcpXdrRate);
-    transient let _icpXdrRateTimer = Timer.recurringTimer<system>(#seconds 600, refreshIcpXdrRate);
+    // Transient: timers don't survive an upgrade, so postupgrade starts it again
+    transient var icpXdrRateTimerId : ?Timer.TimerId = null;
+
+    private func setIcpXdrRateTimer<system>(active : Bool) {
+        switch (icpXdrRateTimerId) {
+            case (?id) { Timer.cancelTimer(id); icpXdrRateTimerId := null };
+            case (null) {};
+        };
+        if (active) {
+            ignore Timer.setTimer<system>(#seconds 0, refreshIcpXdrRate);
+            icpXdrRateTimerId := ?Timer.recurringTimer<system>(#seconds 600, refreshIcpXdrRate);
+        };
+    };
 
     public query func quoteCycles(amountE8s : Nat) : async Types.CyclesQuoteResult {
         if (icpXdrRate.xdr_permyriad_per_icp == 0) {
@@ -8020,9 +8027,7 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         PAUSE_CYCLES_TOPUP := not PAUSE_CYCLES_TOPUP;
-        if (not PAUSE_CYCLES_TOPUP) {
-            ignore refreshIcpXdrRate();
-        };
+        setIcpXdrRateTimer<system>(not PAUSE_CYCLES_TOPUP);
         return #Ok({ auth = "You set the cycles top-up pause flag to " # debug_show(PAUSE_CYCLES_TOPUP) });
     };
 
@@ -10388,5 +10393,8 @@ persistent actor class GameStateCanister() = this {
         topUpDeliveriesStorageStable := [];
         cyclesRecipientsStorage := HashMap.fromIter(Iter.fromArray(cyclesRecipientsStorageStable), cyclesRecipientsStorageStable.size(), Text.equal, Text.hash);
         cyclesRecipientsStorageStable := [];
+        // No timer survives an upgrade, and the new ones reuse the old ids: a stale id would cancel one of them
+        auctionTimerId := null;
+        setIcpXdrRateTimer<system>(not PAUSE_CYCLES_TOPUP);
     };
 };
