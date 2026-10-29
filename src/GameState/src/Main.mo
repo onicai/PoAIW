@@ -277,8 +277,10 @@ persistent actor class GameStateCanister() = this {
     transient let ICP_LEDGER_FEE_E8S : Nat = 10_000;
 
     private func cyclesTopUpConvertE8s(e8s : Nat) : Nat {
-        let amountForCycles : Nat = e8s - protocolFeeCut(e8s);
-        amountForCycles - Nat.min(amountForCycles, 2 * ICP_LEDGER_FEE_E8S);
+        let feeCut = protocolFeeCut(e8s);
+        let ledgerFees = if (DISBURSE_FUNDS_TO_TREASURY and feeCut > 0) { 2 * ICP_LEDGER_FEE_E8S } else { ICP_LEDGER_FEE_E8S };
+        let amountForCycles : Nat = e8s - Nat.min(e8s, feeCut + ledgerFees);
+        amountForCycles;
     };
 
     // 1 XDR buys 1T cycles; the CMC rate is in permyriad (1/10000) XDR per ICP
@@ -5180,6 +5182,9 @@ persistent actor class GameStateCanister() = this {
             case (#CyclesTopUp(_)) {
                 // Always minted by the CMC: cycles sold to dApps never draw down GameState's own balance
                 amountToConvert := cyclesTopUpConvertE8s(transactionEntry.amount);
+                if (amountToConvert == 0) {
+                    return #Err(#Other("Nothing left to convert to cycles"));
+                };
             };
             case (_) { return #Err(#Other("Unsupported")); }
         };
@@ -7684,6 +7689,20 @@ persistent actor class GameStateCanister() = this {
             case (?error) { return ?error; };
             case (null) {};
         };
+        // A disabled canister can't get cycles through a cycles ledger account it owns either
+        switch (recipient) {
+            case (#Account({ owner })) {
+                switch (cyclesRecipientsStorage.get(cyclesRecipientKey(#Canister(owner)))) {
+                    case (?canisterEntry) {
+                        if (not canisterEntry.enabled) {
+                            return ?#Other("Cycles recipient " # cyclesRecipientKey(#Canister(owner)) # " is disabled");
+                        };
+                    };
+                    case (null) {};
+                };
+            };
+            case (#Canister(_)) {};
+        };
         let key = cyclesRecipientKey(recipient);
         switch (cyclesRecipientsStorage.get(key), CYCLES_RECIPIENT_ACCESS) {
             case (?entry, _) {
@@ -7714,7 +7733,7 @@ persistent actor class GameStateCanister() = this {
     // The block flow checks only the minimum: below it, the CMC conversion isn't worth its ledger fee.
     // Above the maximum the payment is still handled; only the fee cut can't reach the treasury.
     private func checkCyclesTopupMinimum(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s < MIN_CYCLES_TOPUP_E8S) {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or cyclesTopUpConvertE8s(amountE8s) == 0) {
             return ?#Other("The amount must be at least " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " e8s");
         };
         return null;
@@ -7722,7 +7741,7 @@ persistent actor class GameStateCanister() = this {
 
     // buyCycles checks this before it takes the payment
     private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s()) {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s() or cyclesTopUpConvertE8s(amountE8s) == 0) {
             return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
         };
         return null;

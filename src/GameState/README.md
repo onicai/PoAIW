@@ -460,7 +460,7 @@ dfx identity remove topup-tester
 
 ## Cycles for dApps
 
-Any dApp can buy cycles from GameState for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). GameState keeps `protocolOperationFeesCut` of the ICP for the protocol, takes the two ICP ledger fees of its own transfers (to the CMC and the treasury), converts the rest with the CMC and delivers the cycles. Cycles sold this way get no bonus and never draw down GameState's own balance.
+Any dApp can buy cycles from GameState for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). GameState keeps `protocolOperationFeesCut` of the ICP for the protocol, takes the ICP ledger fees of its own transfers (to the CMC, and to the treasury when it disburses), converts the rest with the CMC and delivers the cycles. Cycles sold this way get no bonus and never draw down GameState's own balance.
 
 Two ways to pay:
 
@@ -478,7 +478,7 @@ Admin settings (controller only):
 | `togglePauseCyclesTopupAdmin`    | Pause switch, on top of `PAUSE_PROTOCOL`                                                     | paused       |
 | `setCyclesRecipientAccessAdmin`  | `#Whitelist`: only enabled registry entries. `#Open`: any recipient, except disabled entries | `#Whitelist` |
 | `addCyclesRecipientAdmin`        | Add (or rename) a recipient, enabled                                                         |              |
-| `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient                                                                |              |
+| `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient; a disabled canister also blocks the accounts it owns          |              |
 | `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
 | `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0.01 ICP <= minE8s <= maxE8s <= 100 ICP`                            | 0.1 - 10 ICP |
