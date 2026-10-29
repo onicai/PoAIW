@@ -1979,6 +1979,32 @@ def test__retryTopUpDeliveryAdmin_unknown(network: str) -> None:
     assert response == expected_response
 
 
+def test__removeTopUpDeliveryAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
+    """Test removeTopUpDeliveryAdmin - anonymous caller should be rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="removeTopUpDeliveryAdmin",
+        canister_argument="(record { paymentLedger = variant { ICP }; paymentTransactionBlockId = 1 : nat64 })",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def test__removeTopUpDeliveryAdmin_unknown(network: str) -> None:
+    """Test removeTopUpDeliveryAdmin - a block without a delivery record is rejected."""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="removeTopUpDeliveryAdmin",
+        canister_argument="(record { paymentLedger = variant { ICP }; paymentTransactionBlockId = 1 : nat64 })",
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { InvalidId } })"
+    assert response == expected_response
+
+
 def test__getRedeemedFunnaiTransactionBlockAdmin_anonymous(network: str, identity_anonymous: dict) -> None:
     """Test getRedeemedFunnaiTransactionBlockAdmin - anonymous caller should be rejected."""
     response = call_canister_api(

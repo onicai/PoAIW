@@ -4893,37 +4893,29 @@ persistent actor class GameStateCanister() = this {
             updatedAt = now;
             status = #Pending;
         };
-        let key = topUpDeliveryKey(paymentLedger, paymentTransactionBlockId);
-        topUpDeliveriesStorage.put(key, delivery);
-        return await* deliverTopUp(key, delivery);
+        return await* deliverTopUp(topUpDeliveryKey(paymentLedger, paymentTransactionBlockId), delivery);
     };
 
-    // Deliveries awaiting their delivery call right now, so a retry can't deliver them twice
-    transient var inFlightTopUpDeliveries : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
-
-    // async*, so the caller's checks and the in-flight mark happen in the same message
+    // Marks the delivery #Pending before its first await, so a retry can't deliver it twice.
+    // async*, so that happens in the same message as the caller's checks.
     private func deliverTopUp(key : Text, delivery : Types.TopUpDelivery) : async* Types.AddCyclesResult {
-        inFlightTopUpDeliveries.put(key, ());
-        try {
-            let { result; delivered } = switch (delivery.target) {
-                case (#Mainer(mainerAddress)) { await* deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
-            };
-            switch (result) {
-                case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
-                case (#Err(error)) {
-                    D.print("GameState: deliverTopUp - delivery failed, kept for retry: " # key # " " # debug_show(error));
-                    topUpDeliveriesStorage.put(key, {
-                        delivery with
-                        cyclesOwed = delivery.cyclesOwed - delivered : Nat;
-                        updatedAt = Nat64.fromNat(Int.abs(Time.now()));
-                        status = #Failed(debug_show(error));
-                    });
-                };
-            };
-            return result;
-        } finally {
-            inFlightTopUpDeliveries.delete(key);
+        topUpDeliveriesStorage.put(key, { delivery with status = #Pending; updatedAt = Nat64.fromNat(Int.abs(Time.now())) });
+        let { result; delivered } = switch (delivery.target) {
+            case (#Mainer(mainerAddress)) { await* deliverCyclesToMainer(mainerAddress, delivery.cyclesOwed) };
         };
+        switch (result) {
+            case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
+            case (#Err(error)) {
+                D.print("GameState: deliverTopUp - delivery failed, kept for retry: " # key # " " # debug_show(error));
+                topUpDeliveriesStorage.put(key, {
+                    delivery with
+                    cyclesOwed = delivery.cyclesOwed - delivered : Nat;
+                    updatedAt = Nat64.fromNat(Int.abs(Time.now()));
+                    status = #Failed(debug_show(error));
+                });
+            };
+        };
+        return result;
     };
 
     public query (msg) func getTopUpDeliveriesAdmin() : async Types.TopUpDeliveriesResult {
@@ -4937,8 +4929,8 @@ persistent actor class GameStateCanister() = this {
     };
 
     // Delivers the cycles owed for a paid top-up whose delivery failed, without handling the
-    // payment again. A #Pending entry that is not in flight lost its response, so its cycles may
-    // have arrived: it is not retried.
+    // payment again. A #Pending entry is in flight, or lost its response so its cycles may have
+    // arrived: it is never retried. Check the target, then removeTopUpDeliveryAdmin it.
     public shared (msg) func retryTopUpDeliveryAdmin(retryInput : Types.RetryTopUpDeliveryInput) : async Types.AddCyclesResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
@@ -4947,9 +4939,6 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         let key = topUpDeliveryKey(retryInput.paymentLedger, retryInput.paymentTransactionBlockId);
-        if (inFlightTopUpDeliveries.get(key) != null) {
-            return #Err(#Other("The delivery for " # key # " is still in flight"));
-        };
         switch (topUpDeliveriesStorage.get(key)) {
             case (null) { return #Err(#InvalidId); };
             case (?delivery) {
@@ -4958,6 +4947,21 @@ persistent actor class GameStateCanister() = this {
                     case (#Failed(_)) { return await* deliverTopUp(key, delivery); };
                 };
             };
+        };
+    };
+
+    // Drops a delivery record that was settled by hand, e.g. a #Pending one that lost its response.
+    // The payment block stays redeemed.
+    public shared (msg) func removeTopUpDeliveryAdmin(removeInput : Types.RetryTopUpDeliveryInput) : async Types.TopUpDeliveriesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (topUpDeliveriesStorage.remove(topUpDeliveryKey(removeInput.paymentLedger, removeInput.paymentTransactionBlockId))) {
+            case (null) { return #Err(#InvalidId); };
+            case (?delivery) { return #Ok([delivery]); };
         };
     };
 
@@ -4976,12 +4980,24 @@ persistent actor class GameStateCanister() = this {
             case (null) { return null; };
             case (?memoBlob) {
                 let memoBytes = Blob.toArray(memoBlob);
-                if (memoBytes.size() < 2 or memoBytes[0] != MEMO_PAYMENT_MARKER) {
+                if (memoBytes.size() < 2 or memoBytes.size() > 30 or memoBytes[0] != MEMO_PAYMENT_MARKER) {
                     return null;
                 };
                 return ?Principal.fromBlob(Blob.fromArray(Array.subArray<Nat8>(memoBytes, 1, memoBytes.size() - 1 : Nat)));
             };
         };
+    };
+
+    // Rejects ICRC-2 pulls, and with requirePaidByCaller a payment from another account than the
+    // caller's default account, so nobody can redeem someone else's payment before they do.
+    private func checkDirectTransfer(spender : ?Blob, from : Blob, caller : Principal, requirePaidByCaller : Bool, blockIdText : Text) : ?Types.ApiError {
+        if (spender != null) {
+            return ?#Other("Payment block " # blockIdText # " is not a direct transfer");
+        };
+        if (requirePaidByCaller and Blob.notEqual(from, Principal.toLedgerAccount(caller, null))) {
+            return ?#Other("Payment block " # blockIdText # " was not paid from the caller's default account");
+        };
+        return null;
     };
 
     // A memo bound to another target than `target` is always rejected, so a payment made for one
@@ -5480,11 +5496,9 @@ persistent actor class GameStateCanister() = this {
                             return #Err(#Other("Transaction didn't go to Protocol's address"));
                         };
                         let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
-                        if (transferDetails.spender != null) {
-                            return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
-                        };
-                        if (requirePaidByCaller and Blob.notEqual(transferDetails.from, Principal.toLedgerAccount(transactionEntry.redeemedBy, null))) {
-                            return #Err(#Other("Payment block " # blockIdText # " was not paid from the caller's default account"));
+                        switch (checkDirectTransfer(transferDetails.spender, transferDetails.from, transactionEntry.redeemedBy, requirePaidByCaller, blockIdText)) {
+                            case (?error) { return #Err(error); };
+                            case (null) {};
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: verifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
@@ -5583,11 +5597,9 @@ persistent actor class GameStateCanister() = this {
                             return #Err(#Other("Transaction didn't go to Protocol's address"));
                         };
                         let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
-                        if (transferDetails.spender != null) {
-                            return #Err(#Other("Payment block " # blockIdText # " is not a direct transfer"));
-                        };
-                        if (requirePaidByCaller and Blob.notEqual(transferDetails.from, Principal.toLedgerAccount(transactionEntry.redeemedBy, null))) {
-                            return #Err(#Other("Payment block " # blockIdText # " was not paid from the caller's default account"));
+                        switch (checkDirectTransfer(transferDetails.spender, transferDetails.from, transactionEntry.redeemedBy, requirePaidByCaller, blockIdText)) {
+                            case (?error) { return #Err(error); };
+                            case (null) {};
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: whitelistVerifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
@@ -7677,69 +7689,19 @@ persistent actor class GameStateCanister() = this {
                                 case (_) { return #Err(#Other("Unsupported")); }
                             };
 
-                            // Verify user had paid for this topup via the TransactionBlockId
-                            var verifiedPayment : Bool = false;
-                            var amountPaid : Nat = 0;
-                            let redeemedFor : Types.RedeemedForOptions = #MainerTopUp(userMainerEntry.address);
-                            let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                            let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
-                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                                creationTimestamp : Nat64 = creationTimestamp;
-                                redeemedBy : Principal = msg.caller;
-                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                                amount : Nat = amountPaid; // to be updated
-                            };
-                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
                             // requireBoundMemo = false: admin recovery path. The controller is manually
                             // completing a top-up (e.g. one stuck due to a legacy memo), so don't block
                             // on the memo binding here, nor on the payer, as the caller is the admin.
-                            let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false, false);
-                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - verificationResponse: "# debug_show(verificationResponse));
-                            switch (verificationResponse) {
-                                case (#Ok(verificationResult)) {
-                                    verifiedPayment := verificationResult.verified;
-                                    amountPaid := verificationResult.amountPaid;
-                                };
-                                case (_) {
-                                    return #Err(#Other("Payment verification failed"));                      
-                                };
+                            switch (await processTopUpCyclesForMainer({
+                                caller = msg.caller;
+                                paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
+                                mainerEntry = userMainerEntry;
+                                requireBoundMemo = false;
+                                requirePaidByCaller = false;
+                            })) {
+                                case (#Ok(result)) { return #Ok(result.mainerEntry); };
+                                case (#Err(err)) { return #Err(err); };
                             };
-                            if (not verifiedPayment) {
-                                return #Err(#Other("Payment couldn't be verified"));
-                            };
-
-                            let newTransactionEntry : Types.RedeemedTransactionBlock = {
-                                paymentTransactionBlockId : Nat64 = mainerTopUpInfo.paymentTransactionBlockId;
-                                creationTimestamp : Nat64 = creationTimestamp;
-                                redeemedBy : Principal = msg.caller;
-                                redeemedFor : Types.RedeemedForOptions = redeemedFor;
-                                amount : Nat = amountPaid;
-                            };
-                            if (not redeemBlock(#ICP, newTransactionEntry)) {
-                                return #Err(#Other("Already redeemed this transaction block"));
-                            };
-                            let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunds(newTransactionEntry);
-                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse: " # debug_show(handleResponse));
-                            switch (handleResponse) {
-                                case (#Err(error)) {
-                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse FailedOperation: " # debug_show(error));
-                                    return #Err(paymentHandlingFailedError(newTransactionEntry.paymentTransactionBlockId));
-                                };
-                                case (#Ok(handleResult)) {
-                                    D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResult: " # debug_show(handleResult));
-                                    // Credit mAIner agent with cycles (the user paid for)
-                                    switch (await* deliverMainerTopUp(#ICP, newTransactionEntry.paymentTransactionBlockId, userMainerEntry.address, handleResult.cyclesForMainer)) {
-                                        case (#Ok(addCyclesResult)) {
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResult: " # debug_show(addCyclesResult));
-                                            return #Ok(userMainerEntry);
-                                        };
-                                        case (#Err(error)) {
-                                            D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - delivery failed, recorded for retryTopUpDeliveryAdmin: " # debug_show(error));
-                                            return #Err(deliveryFailedError(userMainerEntry.address, error));
-                                        };
-                                    };
-                                };
-                            };                       
                         };
                     };
                 };
