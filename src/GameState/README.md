@@ -477,7 +477,7 @@ Admin settings (controller only):
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
 | `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0 < minE8s <= maxE8s <= 100 ICP`                                    | 0.1 - 10 ICP |
 
-The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. The limits are checked before `buyCycles` takes the payment. The block flow takes any amount, because the ICP is already paid.
+The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. The limits are checked before `buyCycles` takes the payment. The block flow refuses a payment below the minimum (the block stays unredeemed) and handles one above the maximum, because the ICP is already paid. `buyCycles` refuses a mAIner as recipient: mAIners are topped up through the mAIner path.
 
 Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused) and `getCyclesTopupStats()` (delivered top-ups only). The ICP/XDR rate behind the quote is refreshed every 10 minutes while cycles top-ups are not paused.
 

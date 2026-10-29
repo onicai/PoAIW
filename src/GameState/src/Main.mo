@@ -16,7 +16,6 @@ import Order "mo:base/Order";
 import Error "mo:base/Error";
 import Hash "mo:base/Hash";
 import Array "mo:base/Array";
-import Char "mo:base/Char";
 import { setTimer; recurringTimer } = "mo:base/Timer";
 import Timer "mo:base/Timer";
 
@@ -7620,16 +7619,6 @@ persistent actor class GameStateCanister() = this {
     var cyclesRecipientsStorageStable : [(Text, Types.CyclesRecipientEntry)] = [];
     transient var cyclesRecipientsStorage : HashMap.HashMap<Text, Types.CyclesRecipientEntry> = HashMap.HashMap(0, Text.equal, Text.hash);
 
-    private func toHex(bytes : Blob) : Text {
-        let digits = Iter.toArray(Text.toIter("0123456789abcdef"));
-        var hex = "";
-        for (byte in bytes.vals()) {
-            let n = Nat8.toNat(byte);
-            hex := hex # Char.toText(digits[n / 16]) # Char.toText(digits[n % 16]);
-        };
-        return hex;
-    };
-
     // A null subaccount and 32 zero bytes are the same account, so they share a key
     private func cyclesRecipientKey(recipient : Types.CyclesRecipient) : Text {
         switch (recipient) {
@@ -7638,7 +7627,8 @@ persistent actor class GameStateCanister() = this {
                 let subaccountHex = switch (subaccount) {
                     case (null) { "" };
                     case (?bytes) {
-                        if (Array.filter<Nat8>(Blob.toArray(bytes), func(b : Nat8) : Bool { b != 0 }).size() == 0) { "" } else { toHex(bytes) };
+                        let subaccountBytes = Blob.toArray(bytes);
+                        if (Array.find<Nat8>(subaccountBytes, func(b : Nat8) : Bool { b != 0 }) == null) { "" } else { Utils.bytesToText(subaccountBytes) };
                     };
                 };
                 "a:" # Principal.toText(owner) # ":" # subaccountHex;
@@ -7711,7 +7701,16 @@ persistent actor class GameStateCanister() = this {
         Nat.min(MAX_CYCLES_TOPUP_E8S, MAX_TREASURY_DISBURSEMENT_E8S * 100 / protocolOperationFeesCut);
     };
 
-    // Only for buyCycles, before it takes the payment: a paid block outside the limits would be stranded
+    // The block flow checks only the minimum: below it, the CMC conversion isn't worth its ledger fee.
+    // Above the maximum the payment is still handled; only the fee cut can't reach the treasury.
+    private func checkCyclesTopupMinimum(amountE8s : Nat) : ?Types.ApiError {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S) {
+            return ?#Other("The amount must be at least " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " e8s");
+        };
+        return null;
+    };
+
+    // buyCycles checks this before it takes the payment
     private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
         if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s()) {
             return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
@@ -7737,13 +7736,12 @@ persistent actor class GameStateCanister() = this {
     // delivered: the cycles that arrived. A rejected call refunds its cycles.
     private func deliverCycles(recipient : Types.CyclesRecipient, cycles : Nat) : async* { result : Types.AddCyclesResult; delivered : Nat } {
         try {
+            Cycles.add<system>(cycles);
             switch (recipient) {
                 case (#Canister(canisterId)) {
-                    Cycles.add<system>(cycles);
                     await IC0.deposit_cycles({ canister_id = canisterId });
                 };
                 case (#Account(account)) {
-                    Cycles.add<system>(cycles);
                     ignore await CYCLES_LEDGER_ACTOR.deposit({ to = account; memo = null });
                 };
             };
@@ -7829,6 +7827,10 @@ persistent actor class GameStateCanister() = this {
                     verification.amountPaid;
                 };
             };
+            switch (checkCyclesTopupMinimum(amountPaid)) {
+                case (?error) { return #Err(error); };
+                case (null) {};
+            };
             switch (await* probeCyclesRecipient(recipient)) {
                 case (?error) { return #Err(error); };
                 case (null) {};
@@ -7850,6 +7852,14 @@ persistent actor class GameStateCanister() = this {
     public shared (msg) func buyCycles(buyInput : Types.BuyCyclesInput) : async Types.BuyCyclesResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
+        };
+        switch (buyInput.recipient) {
+            case (#Canister(canisterId)) {
+                if (getMainerAgentCanister(Principal.toText(canisterId)) != null) {
+                    return #Err(#Other("Top up a mAIner with topUpCyclesForAnyCanister or topUpCyclesForAnyMainerAgent"));
+                };
+            };
+            case (#Account(_)) {};
         };
         switch (checkCyclesTopup(msg.caller, buyInput.recipient)) {
             case (?error) { return #Err(error); };
