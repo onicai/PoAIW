@@ -270,6 +270,10 @@ persistent actor class GameStateCanister() = this {
     transient let CMC_ACTOR : CMC.CYCLES_MINTING_CANISTER = Types.CyclesMintingCanister_Actor;
     transient let CYCLES_LEDGER_ACTOR = Types.CyclesLedger_Actor;
 
+    private func protocolFeeCut(e8s : Nat) : Nat {
+        e8s * protocolOperationFeesCut / 100;
+    };
+
     // 1 XDR buys 1T cycles; the CMC rate is in permyriad (1/10000) XDR per ICP
     private func icpToCycles(e8s : Nat, xdrPermyriadPerIcp : Nat64) : Nat {
         e8s * Nat64.toNat(xdrPermyriadPerIcp) * Constants.CYCLES_TRILLION / (10_000 * 100_000_000);
@@ -5124,7 +5128,7 @@ persistent actor class GameStateCanister() = this {
         // Calculate cut for Protocol's operational expenses (in ICP)
         D.print("GameState: handleIncomingFunds - protocolOperationFeesCut: "# debug_show(protocolOperationFeesCut));
         D.print("GameState: handleIncomingFunds - protocolOperationFeesCut / 100: "# debug_show(protocolOperationFeesCut / 100));
-        var amountToKeep : Nat = transactionEntry.amount * protocolOperationFeesCut / 100;
+        var amountToKeep : Nat = protocolFeeCut(transactionEntry.amount);
         let amountForMainer : Nat = transactionEntry.amount - amountToKeep;
         var amountToConvert : Nat = 0;
         D.print("GameState: handleIncomingFunds - amountToKeep: "# debug_show(amountToKeep));
@@ -5423,7 +5427,7 @@ persistent actor class GameStateCanister() = this {
         // Calculate cut for Protocol's operational expenses (in FUNNAI)
         D.print("GameState: handleIncomingFunnai - protocolOperationFeesCut: "# debug_show(protocolOperationFeesCut));
         D.print("GameState: handleIncomingFunnai - protocolOperationFeesCut / 100: "# debug_show(protocolOperationFeesCut / 100));
-        var amountToKeep : Nat = transactionEntry.amount * protocolOperationFeesCut / 100;
+        var amountToKeep : Nat = protocolFeeCut(transactionEntry.amount);
         let amountForMainer : Nat = transactionEntry.amount - amountToKeep;
         var amountToConvert : Nat = 0;
         D.print("GameState: handleIncomingFunnai - amountToKeep: "# debug_show(amountToKeep));
@@ -7609,6 +7613,7 @@ persistent actor class GameStateCanister() = this {
     var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
     // The treasury and team disbursements refuse amounts above 10 and 100 ICP
     transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = 100 * 100_000_000;
+    transient let MAX_TREASURY_DISBURSEMENT_E8S : Nat = 10 * 100_000_000;
 
     var cyclesTopupStats : Types.CyclesTopupStats = { topUps = 0; icpPaidE8s = 0; cyclesSold = 0 };
 
@@ -7701,9 +7706,15 @@ persistent actor class GameStateCanister() = this {
         return checkCyclesRecipient(recipient);
     };
 
+    private func maxCyclesTopupE8s() : Nat {
+        if (protocolOperationFeesCut == 0) { return MAX_CYCLES_TOPUP_E8S };
+        Nat.min(MAX_CYCLES_TOPUP_E8S, MAX_TREASURY_DISBURSEMENT_E8S * 100 / protocolOperationFeesCut);
+    };
+
+    // Only for buyCycles, before it takes the payment: a paid block outside the limits would be stranded
     private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > MAX_CYCLES_TOPUP_E8S) {
-            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(MAX_CYCLES_TOPUP_E8S) # " e8s");
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s()) {
+            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
         };
         return null;
     };
@@ -7754,14 +7765,18 @@ persistent actor class GameStateCanister() = this {
                 return #Err(paymentHandlingFailedError(paymentEntry.paymentTransactionBlockId));
             };
             case (#Ok(handleResult)) {
-                cyclesTopupStats := {
-                    topUps = cyclesTopupStats.topUps + 1;
-                    icpPaidE8s = cyclesTopupStats.icpPaidE8s + paymentEntry.amount;
-                    cyclesSold = cyclesTopupStats.cyclesSold + handleResult.cyclesForMainer;
-                };
                 switch (await* deliverPaidTopUp(#ICP, paymentEntry.paymentTransactionBlockId, #Cycles(recipient), handleResult.cyclesForMainer)) {
-                    case (#Ok(_)) { return #Ok(handleResult.cyclesForMainer); };
-                    case (#Err(error)) { return #Err(deliveryFailedError("cycles recipient " # cyclesRecipientKey(recipient), error)); };
+                    case (#Ok(_)) {
+                        cyclesTopupStats := {
+                            topUps = cyclesTopupStats.topUps + 1;
+                            icpPaidE8s = cyclesTopupStats.icpPaidE8s + paymentEntry.amount;
+                            cyclesSold = cyclesTopupStats.cyclesSold + handleResult.cyclesForMainer;
+                        };
+                        return #Ok(handleResult.cyclesForMainer);
+                    };
+                    case (#Err(error)) {
+                        return #Err(deliveryFailedError("cycles recipient " # cyclesRecipientKey(recipient) # " for payment block " # Nat64.toText(paymentEntry.paymentTransactionBlockId), error));
+                    };
                 };
             };
         };
@@ -7774,9 +7789,12 @@ persistent actor class GameStateCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        switch (getMainerAgentCanister(topUpInput.canisterAddress)) {
+        // Traps on a malformed address, before any state change
+        let canisterId = Principal.fromText(topUpInput.canisterAddress);
+        let canisterAddress = Principal.toText(canisterId);
+        switch (getMainerAgentCanister(canisterAddress)) {
             case (?_) {
-                switch (await* topUpAnyMainerAgent(msg.caller, { paymentTransactionBlockId = topUpInput.paymentTransactionBlockId; mainerAgentAddress = topUpInput.canisterAddress })) {
+                switch (await* topUpAnyMainerAgent(msg.caller, { paymentTransactionBlockId = topUpInput.paymentTransactionBlockId; mainerAgentAddress = canisterAddress })) {
                     case (#Ok(result)) { return #Ok({ cyclesAdded = result.cyclesAdded; canisterAddress = result.mainerAgentAddress }); };
                     case (#Err(error)) { return #Err(error); };
                 };
@@ -7784,7 +7802,7 @@ persistent actor class GameStateCanister() = this {
             case (null) {};
         };
 
-        let recipient : Types.CyclesRecipient = #Canister(Principal.fromText(topUpInput.canisterAddress));
+        let recipient : Types.CyclesRecipient = #Canister(canisterId);
         switch (checkCyclesTopup(msg.caller, recipient)) {
             case (?error) { return #Err(error); };
             case (null) {};
@@ -7811,16 +7829,12 @@ persistent actor class GameStateCanister() = this {
                     verification.amountPaid;
                 };
             };
-            switch (checkCyclesTopupAmount(amountPaid)) {
-                case (?error) { return #Err(error); };
-                case (null) {};
-            };
             switch (await* probeCyclesRecipient(recipient)) {
                 case (?error) { return #Err(error); };
                 case (null) {};
             };
             switch (await* processCyclesTopUp({ paymentEntry with amount = amountPaid }, recipient)) {
-                case (#Ok(cyclesAdded)) { return #Ok({ cyclesAdded; canisterAddress = topUpInput.canisterAddress }); };
+                case (#Ok(cyclesAdded)) { return #Ok({ cyclesAdded; canisterAddress }); };
                 case (#Err(error)) { return #Err(error); };
             };
         } finally {
@@ -7876,10 +7890,13 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // The ICP/XDR rate for quoteCycles, refreshed from the CMC every 10 minutes
+    // The ICP/XDR rate for quoteCycles, refreshed from the CMC every 10 minutes while cycles top-ups run
     var icpXdrRate : CMC.IcpXdrConversionRate = { xdr_permyriad_per_icp = 0; timestamp_seconds = 0 };
 
     private func refreshIcpXdrRate() : async () {
+        if (PAUSE_CYCLES_TOPUP) {
+            return;
+        };
         try {
             icpXdrRate := (await CMC_ACTOR.get_icp_xdr_conversion_rate()).data;
         } catch (e) {
@@ -7896,12 +7913,12 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Other("No ICP/XDR rate yet"));
         };
         return #Ok({
-            estimatedCycles = icpToCycles(amountE8s - amountE8s * protocolOperationFeesCut / 100, icpXdrRate.xdr_permyriad_per_icp);
+            estimatedCycles = icpToCycles(amountE8s - protocolFeeCut(amountE8s), icpXdrRate.xdr_permyriad_per_icp);
             feePercent = protocolOperationFeesCut;
             xdrPermyriadPerIcp = icpXdrRate.xdr_permyriad_per_icp;
             rateTimestampSeconds = icpXdrRate.timestamp_seconds;
             minE8s = MIN_CYCLES_TOPUP_E8S;
-            maxE8s = MAX_CYCLES_TOPUP_E8S;
+            maxE8s = maxCyclesTopupE8s();
             access = CYCLES_RECIPIENT_ACCESS;
             paused = PAUSE_PROTOCOL or PAUSE_CYCLES_TOPUP;
         });
@@ -7993,6 +8010,9 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         PAUSE_CYCLES_TOPUP := not PAUSE_CYCLES_TOPUP;
+        if (not PAUSE_CYCLES_TOPUP) {
+            ignore refreshIcpXdrRate();
+        };
         return #Ok({ auth = "You set the cycles top-up pause flag to " # debug_show(PAUSE_CYCLES_TOPUP) });
     };
 

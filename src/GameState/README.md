@@ -475,9 +475,11 @@ Admin settings (controller only):
 | `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient                                                                |              |
 | `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
-| `setCyclesTopupLimitsAdmin`      | Amount per top-up, `0 < minE8s <= maxE8s <= 100 ICP`                                         | 0.1 - 10 ICP |
+| `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0 < minE8s <= maxE8s <= 100 ICP`                                    | 0.1 - 10 ICP |
 
-Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused) and `getCyclesTopupStats()`.
+The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. The limits are checked before `buyCycles` takes the payment. The block flow takes any amount, because the ICP is already paid.
+
+Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused) and `getCyclesTopupStats()` (delivered top-ups only). The ICP/XDR rate behind the quote is refreshed every 10 minutes while cycles top-ups are not paused.
 
 A delivery that fails is kept for `retryTopUpDeliveryAdmin` (see `getTopUpDeliveriesAdmin`), the same as for mAIner top-ups.
 
@@ -529,7 +531,7 @@ dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyCanister "(recor
 dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"<unused canister id>\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
 # expect: Err(Other("Canister <id> can't receive cycles: ...")), and no ICP was pulled
 
-# Amount out of range
+# Amount out of range (buyCycles only)
 dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 1 : nat; fromSubaccount = null })"
 # expect: Err(Other("The amount must be between ..."))
 ```
