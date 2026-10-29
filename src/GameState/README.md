@@ -220,7 +220,7 @@ The change rolls out in three phases:
 | 1 | Owner tops up their own mAIner with the bound memo (manually via dfx in Phase 1; via UI from Phase 2 onward) | `topUpCyclesForMainerAgent` | `Ok` | `Ok` | `Ok` |
 | 2 | Owner tops up their own mAIner with the legacy memo `[0xAD]` (deployed frontend in Phase 1; cached old frontend in Phase 2) | `topUpCyclesForMainerAgent` | `Ok` | `Ok` | `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` |
 | 3 | Anyone tops up someone else's mAIner with the bound memo (gift) | `topUpCyclesForAnyMainerAgent` | `Ok` | `Ok` | `Ok` |
-| 4 | Replay: same `paymentTransactionBlockId` redeemed twice | either | second call → `Err(Other("Already redeemd this transaction block"))` | same | same |
+| 4 | Replay: same `paymentTransactionBlockId` redeemed twice | either | second call → `Err(Other("Already redeemed payment block <BLOCK>"))` | same | same |
 | 5 | Front-run: attacker redeems a third-party's block to a different mAIner | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> doesn't bind to target mAIner <ADDRESS>"))` | same | same |
 | 6 | Missing or invalid memo on ungated endpoint | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` | same | same |
 | 7 | Anonymous caller | either | `Err(Unauthorized)` | same | same |
@@ -450,11 +450,17 @@ dfx --identity anonymous canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesF
 # expect: Err(Unauthorized)
 ```
 
+### Cleanup
+
+```bash
+dfx identity remove topup-tester
+```
+
 ---
 
 ## Cycles for dApps
 
-Any dApp can buy cycles from GameState for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). GameState converts the ICP with the CMC, keeps `protocolOperationFeesCut` of it for the protocol, and delivers the rest. Cycles sold this way get no bonus and never draw down GameState's own balance.
+Any dApp can buy cycles from GameState for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). GameState keeps `protocolOperationFeesCut` of the ICP for the protocol, takes the two ICP ledger fees of its own transfers (to the CMC and the treasury), converts the rest with the CMC and delivers the cycles. Cycles sold this way get no bonus and never draw down GameState's own balance.
 
 Two ways to pay:
 
@@ -475,7 +481,7 @@ Admin settings (controller only):
 | `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient                                                                |              |
 | `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
-| `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0 < minE8s <= maxE8s <= 100 ICP`                                    | 0.1 - 10 ICP |
+| `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0.01 ICP <= minE8s <= maxE8s <= 100 ICP`                            | 0.1 - 10 ICP |
 
 The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. The limits are checked before `buyCycles` takes the payment. The block flow refuses a payment below the minimum (the block stays unredeemed) and handles one above the maximum, because the ICP is already paid. `buyCycles` refuses a mAIner as recipient: mAIners are topped up through the mAIner path.
 
@@ -544,11 +550,4 @@ for i in 1 2; do dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAn
 # expect: exactly one Ok; the other is Err "is being redeemed right now" or "Already redeemed"
 ```
 
----
-
-### Cleanup
-
-```bash
-dfx identity remove topup-tester
-```
 

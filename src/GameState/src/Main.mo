@@ -273,6 +273,14 @@ persistent actor class GameStateCanister() = this {
         e8s * protocolOperationFeesCut / 100;
     };
 
+    // A cycles top-up also pays the ledger fees of GameState's transfers to the CMC and the treasury
+    transient let ICP_LEDGER_FEE_E8S : Nat = 10_000;
+
+    private func cyclesTopUpConvertE8s(e8s : Nat) : Nat {
+        let amountForCycles : Nat = e8s - protocolFeeCut(e8s);
+        amountForCycles - Nat.min(amountForCycles, 2 * ICP_LEDGER_FEE_E8S);
+    };
+
     // 1 XDR buys 1T cycles; the CMC rate is in permyriad (1/10000) XDR per ICP
     private func icpToCycles(e8s : Nat, xdrPermyriadPerIcp : Nat64) : Nat {
         e8s * Nat64.toNat(xdrPermyriadPerIcp) * Constants.CYCLES_TRILLION / (10_000 * 100_000_000);
@@ -5171,7 +5179,7 @@ persistent actor class GameStateCanister() = this {
             };
             case (#CyclesTopUp(_)) {
                 // Always minted by the CMC: cycles sold to dApps never draw down GameState's own balance
-                amountToConvert := amountForMainer;
+                amountToConvert := cyclesTopUpConvertE8s(transactionEntry.amount);
             };
             case (_) { return #Err(#Other("Unsupported")); }
         };
@@ -7612,6 +7620,8 @@ persistent actor class GameStateCanister() = this {
     var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
     // The treasury and team disbursements refuse amounts above 10 and 100 ICP
     transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = 100 * 100_000_000;
+    // Leaves an amount to convert after the fee cut and the ledger fees
+    transient let MIN_CYCLES_TOPUP_LIMIT_E8S : Nat = 1_000_000;
     transient let MAX_TREASURY_DISBURSEMENT_E8S : Nat = 10 * 100_000_000;
 
     var cyclesTopupStats : Types.CyclesTopupStats = { topUps = 0; icpPaidE8s = 0; cyclesSold = 0 };
@@ -7757,7 +7767,12 @@ persistent actor class GameStateCanister() = this {
         if (not redeemBlock(#ICP, paymentEntry)) {
             return #Err(#Other("Already redeemed payment block " # Nat64.toText(paymentEntry.paymentTransactionBlockId)));
         };
-        switch (await handleIncomingFunds(paymentEntry)) {
+        let handleResponse = try {
+            await handleIncomingFunds(paymentEntry);
+        } catch (e) {
+            #Err(#Other(Error.message(e)));
+        };
+        switch (handleResponse) {
             case (#Err(error)) {
                 D.print("GameState: processCyclesTopUp - handleIncomingFunds error: " # debug_show(error));
                 return #Err(paymentHandlingFailedError(paymentEntry.paymentTransactionBlockId));
@@ -7930,7 +7945,7 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Other("No ICP/XDR rate yet"));
         };
         return #Ok({
-            estimatedCycles = icpToCycles(amountE8s - protocolFeeCut(amountE8s), icpXdrRate.xdr_permyriad_per_icp);
+            estimatedCycles = icpToCycles(cyclesTopUpConvertE8s(amountE8s), icpXdrRate.xdr_permyriad_per_icp);
             feePercent = protocolOperationFeesCut;
             xdrPermyriadPerIcp = icpXdrRate.xdr_permyriad_per_icp;
             rateTimestampSeconds = icpXdrRate.timestamp_seconds;
@@ -8038,8 +8053,8 @@ persistent actor class GameStateCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (limits.minE8s == 0 or limits.minE8s > limits.maxE8s or limits.maxE8s > MAX_CYCLES_TOPUP_LIMIT_E8S) {
-            return #Err(#Other("Need 0 < minE8s <= maxE8s <= " # Nat.toText(MAX_CYCLES_TOPUP_LIMIT_E8S)));
+        if (limits.minE8s < MIN_CYCLES_TOPUP_LIMIT_E8S or limits.minE8s > limits.maxE8s or limits.maxE8s > MAX_CYCLES_TOPUP_LIMIT_E8S) {
+            return #Err(#Other("Need " # Nat.toText(MIN_CYCLES_TOPUP_LIMIT_E8S) # " <= minE8s <= maxE8s <= " # Nat.toText(MAX_CYCLES_TOPUP_LIMIT_E8S)));
         };
         MIN_CYCLES_TOPUP_E8S := limits.minE8s;
         MAX_CYCLES_TOPUP_E8S := limits.maxE8s;
@@ -8048,7 +8063,7 @@ persistent actor class GameStateCanister() = this {
 
     // Shared post-gate logic for top-up endpoints: verify the ICP payment,
     // run handleIncomingFunds, then redeem the block and deliver the cycles
-    // (deliverMainerTopUp). The caller is responsible for all gating
+    // (deliverPaidTopUp). The caller is responsible for all gating
     // (anonymous, pause, reserving the block, ownership, mAIner lookup, canisterType).
     private func processTopUpCyclesForMainer(input : Types.ProcessTopUpInput) : async Types.Result<Types.ProcessTopUpResult, Types.ApiError> {
         let { caller; paymentTransactionBlockId; mainerEntry } = input;

@@ -2998,10 +2998,10 @@ def test__togglePauseCyclesTopupAdmin(network: str) -> None:
 
 
 def test__setCyclesTopupLimitsAdmin(network: str) -> None:
-    """Limits must satisfy 0 < min <= max <= 100 ICP."""
-    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 0 : nat; maxE8s = 1 : nat })", network)
-    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 2 : nat; maxE8s = 1 : nat })", network)
-    assert "Need 0 < minE8s" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 1 : nat; maxE8s = 10_000_000_001 : nat })", network)
+    """Limits must satisfy 0.01 ICP <= min <= max <= 100 ICP."""
+    assert "<= minE8s <= maxE8s <=" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 999_999 : nat; maxE8s = 1_000_000 : nat })", network)
+    assert "<= minE8s <= maxE8s <=" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 2_000_000 : nat; maxE8s = 1_000_000 : nat })", network)
+    assert "<= minE8s <= maxE8s <=" in call("setCyclesTopupLimitsAdmin", "(record { minE8s = 1_000_000 : nat; maxE8s = 10_000_000_001 : nat })", network)
     response = call("setCyclesTopupLimitsAdmin", "(record { minE8s = 10_000_000 : nat; maxE8s = 1_000_000_000 : nat })", network)
     assert "variant { Ok" in response
 
