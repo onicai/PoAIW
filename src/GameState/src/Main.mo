@@ -4801,8 +4801,11 @@ persistent actor class GameStateCanister() = this {
     // null: the block is reserved for the caller
     private func reserveBlock(paymentLedger : Types.PaymentLedger, transactionBlock : Nat64) : ?Types.ApiError {
         let key = Nat64.toText(transactionBlock);
-        if (isRedeemedBlock(paymentLedger, transactionBlock) or topUpDeliveriesStorage.get(topUpDeliveryKey(paymentLedger, transactionBlock)) != null) {
+        if (isRedeemedBlock(paymentLedger, transactionBlock)) {
             return ?#Other("Already redeemed payment block " # key);
+        };
+        if (topUpDeliveriesStorage.get(topUpDeliveryKey(paymentLedger, transactionBlock)) != null) {
+            return ?#Other("Payment block " # key # " has a top-up delivery record: see getTopUpDeliveriesAdmin");
         };
         if (inFlightBlocks(paymentLedger).get(key) != null) {
             return ?#Other("Payment block " # key # " is being redeemed right now. Please try again in a minute.");
