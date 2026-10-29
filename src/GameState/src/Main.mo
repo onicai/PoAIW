@@ -4798,13 +4798,17 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func reserveBlock(paymentLedger : Types.PaymentLedger, transactionBlock : Nat64) : Bool {
+    // null: the block is reserved for the caller
+    private func reserveBlock(paymentLedger : Types.PaymentLedger, transactionBlock : Nat64) : ?Types.ApiError {
         let key = Nat64.toText(transactionBlock);
-        if (isRedeemedBlock(paymentLedger, transactionBlock) or inFlightBlocks(paymentLedger).get(key) != null or topUpDeliveriesStorage.get(topUpDeliveryKey(paymentLedger, transactionBlock)) != null) {
-            return false;
+        if (isRedeemedBlock(paymentLedger, transactionBlock) or topUpDeliveriesStorage.get(topUpDeliveryKey(paymentLedger, transactionBlock)) != null) {
+            return ?#Other("Already redeemed payment block " # key);
+        };
+        if (inFlightBlocks(paymentLedger).get(key) != null) {
+            return ?#Other("Payment block " # key # " is being redeemed right now. Please try again in a minute.");
         };
         inFlightBlocks(paymentLedger).put(key, ());
-        return true;
+        return null;
     };
 
     private func releaseBlock(paymentLedger : Types.PaymentLedger, transactionBlock : Nat64) {
@@ -4906,6 +4910,10 @@ persistent actor class GameStateCanister() = this {
         switch (result) {
             case (#Ok(_)) { topUpDeliveriesStorage.delete(key); };
             case (#Err(error)) {
+                if (topUpDeliveriesStorage.get(key) == null) {
+                    D.print("GameState: deliverTopUp - delivery failed after removeTopUpDeliveryAdmin, not kept: " # key # " " # debug_show(error));
+                    return result;
+                };
                 D.print("GameState: deliverTopUp - delivery failed, kept for retry: " # key # " " # debug_show(error));
                 topUpDeliveriesStorage.put(key, {
                     delivery with
@@ -5752,8 +5760,11 @@ persistent actor class GameStateCanister() = this {
             case (#ShareService) { false };
             case (_) { true };
         };
-        if (reservesBlock and not reserveBlock(#ICP, transactionToVerify)) {
-            return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
+        if (reservesBlock) {
+            switch (reserveBlock(#ICP, transactionToVerify)) {
+                case (?error) { return #Err(error); };
+                case (null) {};
+            };
         };
         try {
             D.print("GameState: createUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
@@ -5793,7 +5804,7 @@ persistent actor class GameStateCanister() = this {
                             verifiedPayment := verificationResult.verified;
                             amountPaid := verificationResult.amountPaid;
                         };
-                        case (_) {
+                        case (#Err(error)) {
                             // Outcomment this for testing without actual ICP payment
                             if (Principal.isController(msg.caller)) {
                                 verifiedPayment := true; 
@@ -5801,7 +5812,7 @@ persistent actor class GameStateCanister() = this {
                                 continueForAdminWithoutPaymentVerification := true; // continue with creation
                                 D.print("GameState: createUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
                             } else {
-                                return #Err(#Other("Payment verification failed")); 
+                                return #Err(error);
                             };
                         };
                     };
@@ -5950,8 +5961,11 @@ persistent actor class GameStateCanister() = this {
             case (#ShareService) { false };
             case (_) { true };
         };
-        if (reservesBlock and not reserveBlock(#ICP, transactionToVerify)) {
-            return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionToVerify) )); // no double spending
+        if (reservesBlock) {
+            switch (reserveBlock(#ICP, transactionToVerify)) {
+                case (?error) { return #Err(error); };
+                case (null) {};
+            };
         };
         try {
             D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
@@ -6030,7 +6044,7 @@ persistent actor class GameStateCanister() = this {
                             verifiedPayment := verificationResult.verified;
                             amountPaid := verificationResult.amountPaid;
                         };
-                        case (_) {
+                        case (#Err(error)) {
                             // Outcomment this for testing without actual ICP payment
                             if (Principal.isController(msg.caller)) {
                                 verifiedPayment := true; 
@@ -6038,7 +6052,7 @@ persistent actor class GameStateCanister() = this {
                                 continueForAdminWithoutPaymentVerification := true; // continue with creation
                                 D.print("GameState: whitelistCreateUserMainerAgent - Payment verification failed, but since caller is Admin (controller), we will continue with creation");
                             } else {
-                                return #Err(#Other("Payment verification failed")); 
+                                return #Err(error);
                             };
                         };
                     };
@@ -7446,8 +7460,9 @@ persistent actor class GameStateCanister() = this {
 
         // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        if (not reserveBlock(#ICP, transactionToVerify)) {
-            return #Err(#Other("Already redeemd this transaction block")); // no double spending
+        switch (reserveBlock(#ICP, transactionToVerify)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
         };
         try {
 
@@ -7521,8 +7536,9 @@ persistent actor class GameStateCanister() = this {
 
         // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        if (not reserveBlock(#ICP, transactionToVerify)) {
-            return #Err(#Other("Already redeemd this transaction block"));
+        switch (reserveBlock(#ICP, transactionToVerify)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
         };
         try {
 
@@ -7645,8 +7661,9 @@ persistent actor class GameStateCanister() = this {
 
         // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        if (not reserveBlock(#ICP, transactionToVerify)) {
-            return #Err(#Other("Already redeemd this transaction block")); // no double spending
+        switch (reserveBlock(#ICP, transactionToVerify)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
         };
         try {
 
@@ -7728,8 +7745,9 @@ persistent actor class GameStateCanister() = this {
 
         // Ensure this transaction block isn't redeemed already, nor being redeemed right now (no double spending)
         let transactionToVerify = mainerTopUpInfo.paymentTransactionBlockId;
-        if (not reserveBlock(#FUNNAI, transactionToVerify)) {
-            return #Err(#Other("Already redeemed this transaction block")); // no double spending
+        switch (reserveBlock(#FUNNAI, transactionToVerify)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
         };
         try {
 
@@ -7788,9 +7806,7 @@ persistent actor class GameStateCanister() = this {
                                     verifiedPayment := verificationResult.verified;
                                     amountPaid := verificationResult.amountPaid;
                                 };
-                                case (_) {
-                                    return #Err(#Other("Payment verification failed"));                      
-                                };
+                                case (#Err(error)) { return #Err(error); };
                             };
                             if (not verifiedPayment) {
                                 return #Err(#Other("Payment couldn't be verified"));
