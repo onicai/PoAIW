@@ -10065,7 +10065,20 @@ persistent actor class GameStateCanister() = this {
     // Settles whatever is still open for a sale, in order: the CMC conversion, the delivery, the
     // treasury and the team. Stops at the first failure and keeps the record for retryCyclesSaleAdmin.
     // A settled sale is removed. async*: the first step runs in the caller's message.
+    // Returns the sale as stored after the finally, or as settled when it was removed.
     private func processCyclesSale(paymentTransactionBlockId : Nat64) : async* Types.Result<Types.CyclesSale, Types.ApiError> {
+        switch (await* runCyclesSaleSteps(paymentTransactionBlockId)) {
+            case (#Ok(sale)) {
+                switch (getCyclesSale(paymentTransactionBlockId)) {
+                    case (?stored) { #Ok(stored) };
+                    case (null) { #Ok({ sale with inFlight = false; updatedAt = Nat64.fromNat(Int.abs(Time.now())) }) };
+                };
+            };
+            case (#Err(error)) { #Err(error) };
+        };
+    };
+
+    private func runCyclesSaleSteps(paymentTransactionBlockId : Nat64) : async* Types.Result<Types.CyclesSale, Types.ApiError> {
         var sale = switch (getCyclesSale(paymentTransactionBlockId)) {
             case (null) { return #Err(#InvalidId); };
             case (?existing) { existing };
@@ -10318,15 +10331,7 @@ persistent actor class GameStateCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        switch (await* processCyclesSale(paymentTransactionBlockId)) {
-            case (#Ok(sale)) {
-                switch (getCyclesSale(paymentTransactionBlockId)) {
-                    case (?stored) { #Ok(stored) };
-                    case (null) { #Ok({ sale with inFlight = false }) };
-                };
-            };
-            case (#Err(error)) { #Err(error) };
-        };
+        return await* processCyclesSale(paymentTransactionBlockId);
     };
 
     // The way out for a sale that can't be delivered, e.g. a recipient deleted after the probe:
