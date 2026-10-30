@@ -7614,7 +7614,7 @@ persistent actor class GameStateCanister() = this {
     var PAUSE_CYCLES_TOPUP : Bool = true;
     var MIN_CYCLES_TOPUP_E8S : Nat = 10_000_000; // 0.1 ICP
     var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
-    // The team disbursement refuses amounts above its cap
+    // Upper bound for setCyclesTopupLimitsAdmin; maxCyclesTopupE8s also applies the treasury cap
     transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = MAX_TEAM_DISBURSEMENT_E8S;
     // Leaves an amount to convert after the fee cut and the ledger fees
     transient let MIN_CYCLES_TOPUP_LIMIT_E8S : Nat = 1_000_000;
@@ -7648,7 +7648,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func checkCyclesRecipientShape(recipient : Types.CyclesRecipient) : ?Types.ApiError {
+    private func checkCyclesRecipientAllowed(recipient : Types.CyclesRecipient) : ?Types.ApiError {
         switch (recipient) {
             case (#Canister(canisterId)) {
                 // A canister id is 10 bytes ending in 0x01; this also rules out the anonymous principal and aaaaa-aa
@@ -7678,7 +7678,7 @@ persistent actor class GameStateCanister() = this {
     };
 
     private func checkCyclesRecipient(recipient : Types.CyclesRecipient) : ?Types.ApiError {
-        switch (checkCyclesRecipientShape(recipient)) {
+        switch (checkCyclesRecipientAllowed(recipient)) {
             case (?error) { return ?error; };
             case (null) {};
         };
@@ -7906,7 +7906,7 @@ persistent actor class GameStateCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        switch (checkCyclesRecipientShape(recipientInput.recipient)) {
+        switch (checkCyclesRecipientAllowed(recipientInput.recipient)) {
             case (?error) { return #Err(error); };
             case (null) {};
         };
