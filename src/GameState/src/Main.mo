@@ -16,6 +16,7 @@ import Order "mo:base/Order";
 import Error "mo:base/Error";
 import Hash "mo:base/Hash";
 import Array "mo:base/Array";
+import Trie "mo:base/Trie";
 import { setTimer; recurringTimer } = "mo:base/Timer";
 import Timer "mo:base/Timer";
 
@@ -9783,6 +9784,650 @@ persistent actor class GameStateCanister() = this {
                 };
             };
         };
+    };
+
+    // ---------------------------------------------------------------------------------------
+    // Cycles for dApps: a dApp pays ICP with buyCycles and GameState sends it cycles, from its own
+    // balance first, as for mAIner top-ups. The ICP is pulled into CYCLES_SALES_SUBACCOUNT and every
+    // transfer out of it goes straight to the CMC, the treasury or the team. Nothing may land in the
+    // default account: the mAIner payment endpoints accept any block paid to it.
+
+    transient let CYCLES_LEDGER_ACTOR = Types.CyclesLedger_Actor;
+    transient let CYCLES_SALES_SUBACCOUNT : Blob = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { if (i == 0) { 0xAE } else { 0 } }));
+    // First byte of the icrc1_memo of a buyCycles payment, followed by the recipient's owner
+    transient let MEMO_BUY_CYCLES_MARKER : Nat8 = 0xAE;
+
+    transient let ICP_LEDGER_FEE_E8S : Nat = 10_000;
+    // The same caps as disburseIncomingFundsToTreasury and disburseIncomingFundsToTeam
+    transient let MAX_CYCLES_SALE_TREASURY_E8S : Nat = 10 * 100_000_000;
+    transient let MAX_CYCLES_SALE_TEAM_E8S : Nat = 100 * 100_000_000;
+
+    var CYCLES_RECIPIENT_ACCESS : Types.CyclesRecipientAccess = #Whitelist;
+    var PAUSE_CYCLES_TOPUP : Bool = true;
+    var MIN_CYCLES_TOPUP_E8S : Nat = 10_000_000; // 0.1 ICP
+    var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
+    // Bounds for setCyclesTopupLimitsAdmin; maxCyclesTopupE8s also applies the treasury cap
+    transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = MAX_CYCLES_SALE_TEAM_E8S;
+    transient let MIN_CYCLES_TOPUP_LIMIT_E8S : Nat = 1_000_000;
+
+    var cyclesTopupStats : Types.CyclesTopupStats = { topUps = 0; icpPaidE8s = 0; cyclesSold = 0 };
+    var icpXdrRate : CMC.IcpXdrConversionRate = { xdr_permyriad_per_icp = 0; timestamp_seconds = 0 };
+
+    // Stable Tries, so the upgrade hooks don't need to change
+    var cyclesRecipients : Trie.Trie<Text, Types.CyclesRecipientEntry> = Trie.empty();
+    var cyclesSales : Trie.Trie<Text, Types.CyclesSale> = Trie.empty();
+
+    private func cyclesTrieKey(key : Text) : Trie.Key<Text> {
+        { hash = Text.hash(key); key };
+    };
+
+    private func getCyclesRecipientEntry(key : Text) : ?Types.CyclesRecipientEntry {
+        Trie.find(cyclesRecipients, cyclesTrieKey(key), Text.equal);
+    };
+
+    private func putCyclesRecipientEntry(key : Text, entry : Types.CyclesRecipientEntry) {
+        cyclesRecipients := Trie.put(cyclesRecipients, cyclesTrieKey(key), Text.equal, entry).0;
+    };
+
+    private func getCyclesSale(paymentTransactionBlockId : Nat64) : ?Types.CyclesSale {
+        Trie.find(cyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal);
+    };
+
+    private func putCyclesSale(sale : Types.CyclesSale) {
+        let updated = { sale with updatedAt = Nat64.fromNat(Int.abs(Time.now())) };
+        cyclesSales := Trie.put(cyclesSales, cyclesTrieKey(Nat64.toText(sale.paymentTransactionBlockId)), Text.equal, updated).0;
+    };
+
+    private func removeCyclesSale(paymentTransactionBlockId : Nat64) {
+        cyclesSales := Trie.remove(cyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal).0;
+    };
+
+    private func cyclesSaleCutE8s(amountE8s : Nat) : Nat {
+        amountE8s * protocolOperationFeesCut / 100;
+    };
+
+    // The subaccount pays the ledger fee of each transfer out of it: to the team or the CMC, and
+    // to the treasury when there is a cut
+    private func cyclesSaleRestE8s(amountE8s : Nat) : Nat {
+        let cut = cyclesSaleCutE8s(amountE8s);
+        let ledgerFees = if (cut > 0) { 2 * ICP_LEDGER_FEE_E8S } else { ICP_LEDGER_FEE_E8S };
+        amountE8s - Nat.min(amountE8s, cut + ledgerFees);
+    };
+
+    // 1 XDR buys 1T cycles; the CMC rate is in permyriad (1/10000) XDR per ICP
+    private func icpToCycles(e8s : Nat, xdrPermyriadPerIcp : Nat64) : Nat {
+        e8s * Nat64.toNat(xdrPermyriadPerIcp) * Constants.CYCLES_TRILLION / (10_000 * 100_000_000);
+    };
+
+    // A null subaccount and 32 zero bytes are the same account, so they share a key
+    private func cyclesRecipientKey(recipient : Types.CyclesRecipient) : Text {
+        switch (recipient) {
+            case (#Canister(canisterId)) { "c:" # Principal.toText(canisterId) };
+            case (#Account({ owner; subaccount })) {
+                let subaccountHex = switch (subaccount) {
+                    case (null) { "" };
+                    case (?bytes) {
+                        let subaccountBytes = Blob.toArray(bytes);
+                        if (Array.find<Nat8>(subaccountBytes, func(b : Nat8) : Bool { b != 0 }) == null) { "" } else { Utils.bytesToText(subaccountBytes) };
+                    };
+                };
+                "a:" # Principal.toText(owner) # ":" # subaccountHex;
+            };
+        };
+    };
+
+    private func cyclesRecipientOwner(recipient : Types.CyclesRecipient) : Principal {
+        switch (recipient) {
+            case (#Canister(canisterId)) { canisterId };
+            case (#Account({ owner })) { owner };
+        };
+    };
+
+    private func checkCyclesRecipientAllowed(recipient : Types.CyclesRecipient) : ?Types.ApiError {
+        switch (recipient) {
+            case (#Canister(canisterId)) {
+                // A canister id is 10 bytes ending in 0x01; this also rules out the anonymous principal and aaaaa-aa
+                let bytes = Blob.toArray(Principal.toBlob(canisterId));
+                if (bytes.size() != 10 or bytes[9] != 0x01 or Principal.equal(canisterId, Principal.fromActor(this))) {
+                    return ?#Other(Principal.toText(canisterId) # " is not a canister that can receive cycles");
+                };
+            };
+            case (#Account({ owner; subaccount })) {
+                if (Principal.isAnonymous(owner)) {
+                    return ?#Other("The anonymous principal can't own a cycles ledger account");
+                };
+                switch (subaccount) {
+                    case (?bytes) {
+                        if (bytes.size() != 32) {
+                            return ?#Other("A subaccount must be 32 bytes");
+                        };
+                    };
+                    case (null) {};
+                };
+            };
+        };
+        if (getMainerAgentCanister(Principal.toText(cyclesRecipientOwner(recipient))) != null) {
+            return ?#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent");
+        };
+        return null;
+    };
+
+    private func checkCyclesRecipient(recipient : Types.CyclesRecipient) : ?Types.ApiError {
+        switch (checkCyclesRecipientAllowed(recipient)) {
+            case (?error) { return ?error; };
+            case (null) {};
+        };
+        // A disabled canister can't get cycles through a cycles ledger account it owns either
+        switch (recipient) {
+            case (#Account({ owner })) {
+                switch (getCyclesRecipientEntry(cyclesRecipientKey(#Canister(owner)))) {
+                    case (?canisterEntry) {
+                        if (not canisterEntry.enabled) {
+                            return ?#Other("Cycles recipient " # cyclesRecipientKey(#Canister(owner)) # " is disabled");
+                        };
+                    };
+                    case (null) {};
+                };
+            };
+            case (#Canister(_)) {};
+        };
+        let key = cyclesRecipientKey(recipient);
+        switch (getCyclesRecipientEntry(key), CYCLES_RECIPIENT_ACCESS) {
+            case (?entry, _) {
+                if (not entry.enabled) {
+                    return ?#Other("Cycles recipient " # key # " is disabled");
+                };
+            };
+            case (null, #Whitelist) {
+                return ?#Other("Cycles recipient " # key # " is not whitelisted");
+            };
+            case (null, #Open) {};
+        };
+        return null;
+    };
+
+    private func maxCyclesTopupE8s() : Nat {
+        if (protocolOperationFeesCut == 0) { return MAX_CYCLES_TOPUP_E8S };
+        Nat.min(MAX_CYCLES_TOPUP_E8S, MAX_CYCLES_SALE_TREASURY_E8S * 100 / protocolOperationFeesCut);
+    };
+
+    private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s() or cyclesSaleRestE8s(amountE8s) == 0) {
+            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
+        };
+        return null;
+    };
+
+    private func checkBuyCycles(caller : Principal, buyInput : Types.BuyCyclesInput) : ?Types.ApiError {
+        if ((PAUSE_PROTOCOL or PAUSE_CYCLES_TOPUP) and not Principal.isController(caller)) {
+            return ?#Other("Cycles top-ups are currently paused");
+        };
+        switch (checkCyclesRecipient(buyInput.recipient)) {
+            case (?error) { ?error };
+            case (null) { checkCyclesTopupAmount(buyInput.amountE8s) };
+        };
+    };
+
+    // Before any payment is taken: a canister that doesn't exist rejects a deposit of 0 cycles
+    private func probeCyclesRecipient(recipient : Types.CyclesRecipient) : async* ?Types.ApiError {
+        switch (recipient) {
+            case (#Canister(canisterId)) {
+                try {
+                    await IC0.deposit_cycles({ canister_id = canisterId });
+                } catch (e) {
+                    return ?#Other("Canister " # Principal.toText(canisterId) # " can't receive cycles: " # Error.message(e));
+                };
+            };
+            case (#Account(_)) {};
+        };
+        return null;
+    };
+
+    private func refreshIcpXdrRate() : async* ?Types.ApiError {
+        try {
+            icpXdrRate := (await CMC_ACTOR.get_icp_xdr_conversion_rate()).data;
+            return null;
+        } catch (e) {
+            return ?#Other("Couldn't get the ICP/XDR rate from the CMC: " # Error.message(e));
+        };
+    };
+
+    // A rejected call refunds its cycles
+    private func deliverCycles(recipient : Types.CyclesRecipient, cycles : Nat) : async* ?Text {
+        try {
+            Cycles.add<system>(cycles);
+            switch (recipient) {
+                case (#Canister(canisterId)) {
+                    await IC0.deposit_cycles({ canister_id = canisterId });
+                };
+                case (#Account(account)) {
+                    ignore await CYCLES_LEDGER_ACTOR.deposit({ to = account; memo = null });
+                };
+            };
+            return null;
+        } catch (e) {
+            return ?("Delivering the cycles failed: " # Error.message(e));
+        };
+    };
+
+    private func transferFromCyclesSales(to : TokenLedger.Account, amountE8s : Nat, memo : ?Blob) : async* Types.Result<Nat64, Text> {
+        try {
+            switch (await ICP_LEDGER_ACTOR.icrc1_transfer({ to; fee = null; memo; from_subaccount = ?CYCLES_SALES_SUBACCOUNT; created_at_time = null; amount = amountE8s })) {
+                case (#Ok(blockIndex)) { return #Ok(Nat64.fromNat(blockIndex)); };
+                case (#Err(error)) { return #Err(debug_show(error)); };
+            };
+        } catch (e) {
+            return #Err(Error.message(e));
+        };
+    };
+
+    private func payTreasuryFromCyclesSales(amountE8s : Nat) : async* ?Text {
+        if (not DISBURSE_FUNDS_TO_TREASURY) {
+            return ?"Disbursing to the treasury is off";
+        };
+        if (amountE8s > MAX_CYCLES_SALE_TREASURY_E8S) {
+            return ?("The treasury cut " # Nat.toText(amountE8s) # " is above the disbursement cap");
+        };
+        switch (await* transferFromCyclesSales({ owner = Principal.fromText(TREASURY_CANISTER_ID); subaccount = null }, amountE8s, null)) {
+            case (#Err(error)) { return ?("Treasury transfer failed: " # error); };
+            case (#Ok(blockIndex)) {
+                let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
+                try {
+                    ignore await Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
+                } catch (e) {
+                    D.print("GameState: payTreasuryFromCyclesSales - Failed to notify treasury canister: " # Error.message(e));
+                };
+                return null;
+            };
+        };
+    };
+
+    private func payTeamFromCyclesSales(amountE8s : Nat) : async* ?Text {
+        if (not DISBURSE_FUNDS_TO_TEAM) {
+            return ?"Disbursing to the team is off";
+        };
+        if (amountE8s > MAX_CYCLES_SALE_TEAM_E8S) {
+            return ?("The team amount " # Nat.toText(amountE8s) # " is above the disbursement cap");
+        };
+        if (Utils.bytesToText(Blob.toArray(TEAM_WALLET_ADDRESS)) != TEAM_WALLET_ICP_NATIVE_ACCOUNT_IDENTIFIER) {
+            return ?"Team wallet account derivation mismatch";
+        };
+        try {
+            switch (await ICP_LEDGER_ACTOR.transfer({ to = TEAM_WALLET_ADDRESS; fee = { e8s = Nat64.fromNat(ICP_LEDGER_FEE_E8S) }; memo = 42; from_subaccount = ?CYCLES_SALES_SUBACCOUNT; created_at_time = null; amount = { e8s = Nat64.fromNat(amountE8s) } })) {
+                case (#Ok(_)) { return null; };
+                case (#Err(error)) { return ?("Team transfer failed: " # debug_show(error)); };
+            };
+        } catch (e) {
+            return ?("Team transfer failed: " # Error.message(e));
+        };
+    };
+
+    // Settles whatever is still open for a sale, in order: the CMC conversion, the delivery, the
+    // treasury and the team. Stops at the first failure and keeps the record for retryCyclesSaleAdmin.
+    // A settled sale is removed. async*: the first step runs in the caller's message.
+    private func processCyclesSale(paymentTransactionBlockId : Nat64) : async* Types.Result<Types.CyclesSale, Types.ApiError> {
+        var sale = switch (getCyclesSale(paymentTransactionBlockId)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?existing) { existing };
+        };
+        if (sale.inFlight) {
+            return #Err(#Other("Cycles sale " # Nat64.toText(paymentTransactionBlockId) # " is being processed right now"));
+        };
+        sale := { sale with inFlight = true; lastError = null };
+        putCyclesSale(sale);
+        try {
+            if (sale.source == #Cmc and sale.cmcBlock == null) {
+                let cmcAccount : TokenLedger.Account = { owner = Principal.fromActor(CMC_ACTOR); subaccount = ?PROTOCOL_SUBACCOUNT };
+                switch (await* transferFromCyclesSales(cmcAccount, sale.restE8s, ?"\54\50\55\50\00\00\00\00")) {
+                    case (#Err(error)) {
+                        sale := { sale with lastError = ?("CMC transfer failed: " # error) };
+                        putCyclesSale(sale);
+                        return #Ok(sale);
+                    };
+                    case (#Ok(cmcBlock)) {
+                        sale := { sale with cmcBlock = ?cmcBlock };
+                        putCyclesSale(sale);
+                    };
+                };
+            };
+            switch (sale.source, sale.cmcBlock) {
+                case (#Cmc, ?cmcBlock) {
+                    if (sale.cyclesOwed == 0) {
+                        let notifyError : ?Text = try {
+                            switch (await CMC_ACTOR.notify_top_up({ block_index = cmcBlock; canister_id = Principal.fromActor(this) })) {
+                                case (#Ok(cyclesReceived)) {
+                                    sale := { sale with cyclesOwed = cyclesReceived };
+                                    putCyclesSale(sale);
+                                    null;
+                                };
+                                case (#Err(error)) { ?("CMC notify_top_up failed: " # debug_show(error)) };
+                            };
+                        } catch (e) {
+                            ?("CMC notify_top_up failed: " # Error.message(e));
+                        };
+                        switch (notifyError) {
+                            case (?error) {
+                                sale := { sale with lastError = ?error };
+                                putCyclesSale(sale);
+                                return #Ok(sale);
+                            };
+                            case (null) {};
+                        };
+                    };
+                };
+                case (_) {};
+            };
+            if (not sale.delivered) {
+                switch (await* deliverCycles(sale.recipient, sale.cyclesOwed)) {
+                    case (?error) {
+                        sale := { sale with lastError = ?error };
+                        putCyclesSale(sale);
+                        return #Ok(sale);
+                    };
+                    case (null) {
+                        sale := { sale with delivered = true };
+                        putCyclesSale(sale);
+                        cyclesTopupStats := {
+                            topUps = cyclesTopupStats.topUps + 1;
+                            icpPaidE8s = cyclesTopupStats.icpPaidE8s + sale.amountE8s;
+                            cyclesSold = cyclesTopupStats.cyclesSold + sale.cyclesOwed;
+                        };
+                    };
+                };
+            };
+            if (not sale.treasuryPaid) {
+                switch (await* payTreasuryFromCyclesSales(sale.cutE8s)) {
+                    case (?error) {
+                        sale := { sale with lastError = ?error };
+                        putCyclesSale(sale);
+                        return #Ok(sale);
+                    };
+                    case (null) {
+                        sale := { sale with treasuryPaid = true };
+                        putCyclesSale(sale);
+                    };
+                };
+            };
+            if (not sale.teamPaid) {
+                switch (await* payTeamFromCyclesSales(sale.restE8s)) {
+                    case (?error) {
+                        sale := { sale with lastError = ?error };
+                        putCyclesSale(sale);
+                        return #Ok(sale);
+                    };
+                    case (null) {
+                        sale := { sale with teamPaid = true };
+                        putCyclesSale(sale);
+                    };
+                };
+            };
+            removeCyclesSale(paymentTransactionBlockId);
+            return #Ok({ sale with inFlight = false });
+        } finally {
+            switch (getCyclesSale(paymentTransactionBlockId)) {
+                case (?open) { putCyclesSale({ open with inFlight = false }) };
+                case (null) {};
+            };
+        };
+    };
+
+    // One call: pulls amountE8s with icrc2_transfer_from, then delivers the cycles. The caller
+    // first approves GameState for amountE8s plus the ICP ledger fee.
+    public shared (msg) func buyCycles(buyInput : Types.BuyCyclesInput) : async Types.BuyCyclesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (checkBuyCycles(msg.caller, buyInput)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        switch (await* probeCyclesRecipient(buyInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        switch (await* refreshIcpXdrRate()) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        // An admin may have paused, disabled or changed the limits during the awaits
+        switch (checkBuyCycles(msg.caller, buyInput)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        let memo = Blob.fromArray(Array.append<Nat8>([MEMO_BUY_CYCLES_MARKER], Blob.toArray(Principal.toBlob(cyclesRecipientOwner(buyInput.recipient)))));
+        let transferResult = try {
+            await ICP_LEDGER_ACTOR.icrc2_transfer_from({
+                from = { owner = msg.caller; subaccount = buyInput.fromSubaccount };
+                to = { owner = Principal.fromActor(this); subaccount = ?CYCLES_SALES_SUBACCOUNT };
+                amount = buyInput.amountE8s;
+                fee = null;
+                memo = ?memo;
+                created_at_time = null;
+                spender_subaccount = null;
+            });
+        } catch (e) {
+            return #Err(#Other("Payment failed: " # Error.message(e)));
+        };
+        let paymentTransactionBlockId = switch (transferResult) {
+            case (#Err(error)) { return #Err(#Other("Payment failed: " # debug_show(error))); };
+            case (#Ok(blockIndex)) { Nat64.fromNat(blockIndex) };
+        };
+        // From here on the record holds the payment, before any other await
+        let cutE8s = cyclesSaleCutE8s(buyInput.amountE8s);
+        let restE8s = cyclesSaleRestE8s(buyInput.amountE8s);
+        let cyclesAtRate = icpToCycles(restE8s, icpXdrRate.xdr_permyriad_per_icp);
+        let source : Types.CyclesSaleSource = if (Cycles.balance() >= PROTOCOL_CYCLES_BALANCE_BUFFER + cyclesAtRate) { #OwnCycles } else { #Cmc };
+        let now = Nat64.fromNat(Int.abs(Time.now()));
+        putCyclesSale({
+            paymentTransactionBlockId;
+            caller = msg.caller;
+            recipient = buyInput.recipient;
+            amountE8s = buyInput.amountE8s;
+            cutE8s;
+            restE8s;
+            source;
+            cmcBlock = null;
+            cyclesOwed = if (source == #OwnCycles) { cyclesAtRate } else { 0 };
+            delivered = false;
+            treasuryPaid = cutE8s == 0;
+            teamPaid = source == #Cmc;
+            inFlight = false;
+            lastError = null;
+            createdAt = now;
+            updatedAt = now;
+        });
+        switch (await* processCyclesSale(paymentTransactionBlockId)) {
+            case (#Ok(sale)) {
+                if (sale.delivered) {
+                    return #Ok({ cyclesAdded = sale.cyclesOwed; paymentTransactionBlockId });
+                };
+                let error = switch (sale.lastError) { case (?text) { text }; case (null) { "" } };
+                return #Err(#Other("Payment received in block " # Nat64.toText(paymentTransactionBlockId) # ", but the cycles were not delivered yet. It is recorded for a retry by an admin: " # error));
+            };
+            case (#Err(error)) { return #Err(error); };
+        };
+    };
+
+    public query func quoteCycles(amountE8s : Nat) : async Types.CyclesQuoteResult {
+        if (icpXdrRate.xdr_permyriad_per_icp == 0) {
+            return #Err(#Other("No ICP/XDR rate yet"));
+        };
+        return #Ok({
+            estimatedCycles = icpToCycles(cyclesSaleRestE8s(amountE8s), icpXdrRate.xdr_permyriad_per_icp);
+            feePercent = protocolOperationFeesCut;
+            xdrPermyriadPerIcp = icpXdrRate.xdr_permyriad_per_icp;
+            rateTimestampSeconds = icpXdrRate.timestamp_seconds;
+            minE8s = MIN_CYCLES_TOPUP_E8S;
+            maxE8s = maxCyclesTopupE8s();
+            access = CYCLES_RECIPIENT_ACCESS;
+            paused = PAUSE_PROTOCOL or PAUSE_CYCLES_TOPUP;
+        });
+    };
+
+    // Delivered sales only
+    public query func getCyclesTopupStats() : async Types.Result<Types.CyclesTopupStats, Types.ApiError> {
+        return #Ok(cyclesTopupStats);
+    };
+
+    public shared (msg) func refreshIcpXdrRateAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (await* refreshIcpXdrRate()) {
+            case (?error) { return #Err(error); };
+            case (null) { return #Ok({ auth = "ICP/XDR rate: " # debug_show(icpXdrRate) }); };
+        };
+    };
+
+    // Sales that are not fully settled
+    public query (msg) func getCyclesSalesAdmin() : async Types.CyclesSalesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(Iter.toArray(Iter.map<(Text, Types.CyclesSale), Types.CyclesSale>(Trie.iter(cyclesSales), func((_, sale)) { sale })));
+    };
+
+    public shared (msg) func retryCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.Result<Types.CyclesSale, Types.ApiError> {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return await* processCyclesSale(paymentTransactionBlockId);
+    };
+
+    // The ICP of unsettled sales, plus the ledger fees still to pay
+    public shared (msg) func getCyclesSalesBalanceAdmin() : async Types.Result<Nat, Types.ApiError> {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        try {
+            return #Ok(await ICP_LEDGER_ACTOR.icrc1_balance_of({ owner = Principal.fromActor(this); subaccount = ?CYCLES_SALES_SUBACCOUNT }));
+        } catch (e) {
+            return #Err(#Other(Error.message(e)));
+        };
+    };
+
+    public shared (msg) func addCyclesRecipientAdmin(recipientInput : Types.CyclesRecipientInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (checkCyclesRecipientAllowed(recipientInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        let key = cyclesRecipientKey(recipientInput.recipient);
+        switch (getCyclesRecipientEntry(key)) {
+            case (?existing) {
+                putCyclesRecipientEntry(key, { existing with recipient = recipientInput.recipient; name = recipientInput.name });
+                return #Ok({ auth = "You renamed cycles recipient " # key # " (enabled: " # debug_show(existing.enabled) # ")" });
+            };
+            case (null) {
+                putCyclesRecipientEntry(key, {
+                    recipient = recipientInput.recipient;
+                    name = recipientInput.name;
+                    enabled = true;
+                    addedAt = Nat64.fromNat(Int.abs(Time.now()));
+                });
+                return #Ok({ auth = "You added cycles recipient " # key });
+            };
+        };
+    };
+
+    public shared (msg) func removeCyclesRecipientAdmin(recipient : Types.CyclesRecipient) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let key = cyclesRecipientKey(recipient);
+        let (remaining, removed) = Trie.remove(cyclesRecipients, cyclesTrieKey(key), Text.equal);
+        switch (removed) {
+            case (null) { return #Err(#InvalidId); };
+            case (?_) {
+                cyclesRecipients := remaining;
+                return #Ok({ auth = "You removed cycles recipient " # key });
+            };
+        };
+    };
+
+    // A disabled recipient is refused in #Open mode too
+    public shared (msg) func setCyclesRecipientEnabledAdmin(enabledInput : Types.CyclesRecipientEnabledInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let key = cyclesRecipientKey(enabledInput.recipient);
+        switch (getCyclesRecipientEntry(key)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?entry) {
+                putCyclesRecipientEntry(key, { entry with enabled = enabledInput.enabled });
+                return #Ok({ auth = "You set cycles recipient " # key # " enabled to " # debug_show(enabledInput.enabled) });
+            };
+        };
+    };
+
+    public query (msg) func getCyclesRecipientsAdmin() : async Types.CyclesRecipientsResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(Iter.toArray(Iter.map<(Text, Types.CyclesRecipientEntry), Types.CyclesRecipientEntry>(Trie.iter(cyclesRecipients), func((_, entry)) { entry })));
+    };
+
+    public shared (msg) func setCyclesRecipientAccessAdmin(access : Types.CyclesRecipientAccess) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        CYCLES_RECIPIENT_ACCESS := access;
+        return #Ok({ auth = "You set the cycles recipient access to " # debug_show(access) });
+    };
+
+    public shared (msg) func togglePauseCyclesTopupAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        PAUSE_CYCLES_TOPUP := not PAUSE_CYCLES_TOPUP;
+        return #Ok({ auth = "You set the cycles top-up pause flag to " # debug_show(PAUSE_CYCLES_TOPUP) });
+    };
+
+    public shared (msg) func setCyclesTopupLimitsAdmin(limits : Types.CyclesTopupLimitsInput) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (limits.minE8s < MIN_CYCLES_TOPUP_LIMIT_E8S or limits.minE8s > limits.maxE8s or limits.maxE8s > MAX_CYCLES_TOPUP_LIMIT_E8S) {
+            return #Err(#Other("Need " # Nat.toText(MIN_CYCLES_TOPUP_LIMIT_E8S) # " <= minE8s <= maxE8s <= " # Nat.toText(MAX_CYCLES_TOPUP_LIMIT_E8S)));
+        };
+        MIN_CYCLES_TOPUP_E8S := limits.minE8s;
+        MAX_CYCLES_TOPUP_E8S := limits.maxE8s;
+        return #Ok({ auth = "You set the cycles top-up limits to " # debug_show(limits) });
     };
 
 // Upgrade Hooks (TODO - Implementation: upgrade Motoko to use enhanced orthogonal persistence)
