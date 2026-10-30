@@ -2964,6 +2964,10 @@ def test__cyclesRecipient_registry(network: str) -> None:
     assert "variant { Ok" in response
     response = call("getCyclesRecipientsAdmin", "()", network)
     assert "enabled = false" in response
+    response = call("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "renamed" }})', network)
+    assert "You renamed cycles recipient" in response and "(enabled: false)" in response
+    response = call("getCyclesRecipientsAdmin", "()", network)
+    assert '"renamed"' in response and "enabled = false" in response
     response = call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
     assert "variant { Ok" in response
     response = call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)

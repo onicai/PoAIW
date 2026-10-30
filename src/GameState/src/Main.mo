@@ -7614,6 +7614,7 @@ persistent actor class GameStateCanister() = this {
     var PAUSE_CYCLES_TOPUP : Bool = true;
     var MIN_CYCLES_TOPUP_E8S : Nat = 10_000_000; // 0.1 ICP
     var MAX_CYCLES_TOPUP_E8S : Nat = 10 * 100_000_000; // 10 ICP
+    // The team disbursement refuses amounts above its cap
     transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = MAX_TEAM_DISBURSEMENT_E8S;
     // Leaves an amount to convert after the fee cut and the ledger fees
     transient let MIN_CYCLES_TOPUP_LIMIT_E8S : Nat = 1_000_000;
@@ -7669,6 +7670,9 @@ persistent actor class GameStateCanister() = this {
                     case (null) {};
                 };
             };
+        };
+        if (getMainerAgentCanister(Principal.toText(cyclesRecipientOwner(recipient))) != null) {
+            return ?#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent");
         };
         return null;
     };
@@ -7797,24 +7801,15 @@ persistent actor class GameStateCanister() = this {
     // First byte of the icrc1_memo of a buyCycles payment, followed by the recipient's owner
     transient let MEMO_BUY_CYCLES_MARKER : Nat8 = 0xAE;
 
-    private func isMainerOwnedRecipient(recipient : Types.CyclesRecipient) : Bool {
-        getMainerAgentCanister(Principal.toText(cyclesRecipientOwner(recipient))) != null;
-    };
-
     private func checkBuyCycles(caller : Principal, buyInput : Types.BuyCyclesInput) : ?Types.ApiError {
         switch (checkCyclesTopup(caller, buyInput.recipient)) {
-            case (?error) { return ?error };
-            case (null) {};
+            case (?error) { ?error };
+            case (null) { checkCyclesTopupAmount(buyInput.amountE8s) };
         };
-        if (isMainerOwnedRecipient(buyInput.recipient)) {
-            return ?#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent");
-        };
-        return checkCyclesTopupAmount(buyInput.amountE8s);
     };
 
     // One call: pulls amountE8s with icrc2_transfer_from, then delivers the cycles. The caller
     // first approves GameState for amountE8s plus the ICP ledger fee.
-
     public shared (msg) func buyCycles(buyInput : Types.BuyCyclesInput) : async Types.BuyCyclesResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
@@ -7914,9 +7909,6 @@ persistent actor class GameStateCanister() = this {
         switch (checkCyclesRecipientShape(recipientInput.recipient)) {
             case (?error) { return #Err(error); };
             case (null) {};
-        };
-        if (isMainerOwnedRecipient(recipientInput.recipient)) {
-            return #Err(#Other("A mAIner is topped up with topUpCyclesForAnyMainerAgent"));
         };
         let key = cyclesRecipientKey(recipientInput.recipient);
         switch (cyclesRecipientsStorage.get(key)) {
