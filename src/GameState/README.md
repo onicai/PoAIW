@@ -474,7 +474,7 @@ The flow is separate from the mAIner payment paths:
 
 Every transfer out of the subaccount goes straight to the CMC, the treasury or the team. Nothing passes through GameState's default account. Cycles sold this way get no bonus.
 
-A sale that isn't fully settled (CMC step, delivery, treasury or team payment failed, or a `DISBURSE_FUNDS_TO_*` flag is off) is kept with its `lastError`. `retryCyclesSaleAdmin` finishes what is open, in that order; the CMC never mints twice for one block. A settled sale is removed.
+A sale that isn't fully settled (CMC step, delivery, treasury or team payment failed, or a `DISBURSE_FUNDS_TO_*` flag is off) is kept with its `lastError`. `retryCyclesSaleAdmin` finishes what is open, in that order; the CMC never mints twice for one block. A sale recorded for GameState's own cycles switches to the CMC when GameState's balance has dropped below the buffer in the meantime. The treasury and team payments are independent. A settled sale is removed. A sale that can't be delivered (e.g. the recipient was deleted after the probe) is closed with `refundCyclesSaleAdmin`, as long as none of its ICP has left the subaccount.
 
 Admin endpoints (controller only):
 
@@ -490,7 +490,7 @@ Admin endpoints (controller only):
 | `refreshIcpXdrRateAdmin`         | Fetch the ICP/XDR rate from the CMC (also done by every `buyCycles`)                           |              |
 | `getCyclesSalesAdmin`            | List the sales that are not fully settled                                                      |              |
 | `retryCyclesSaleAdmin`           | Finish an unsettled sale: CMC step, delivery, treasury, team                                   |              |
-| `refundCyclesSaleAdmin`          | Refund an undelivered sale to the buyer's default account and close it                         |              |
+| `refundCyclesSaleAdmin`          | Refund an undelivered sale (payment minus fee) to the account that paid, and close it          |              |
 | `getCyclesSalesBalanceAdmin`     | ICP balance of the cycles-sales subaccount                                                     |              |
 
 The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. `buyCycles` refuses a mAIner as recipient, also as the owner of a cycles ledger account: mAIners are topped up with `topUpCyclesForAnyMainerAgent`.

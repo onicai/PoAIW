@@ -642,12 +642,14 @@ module Types {
     public type CyclesSale = {
         paymentTransactionBlockId : Nat64;
         caller : Principal;
+        fromSubaccount : ?Blob; // the buyer's account that paid, for a refund
         recipient : CyclesRecipient;
         amountE8s : Nat;
         cutE8s : Nat; // for the treasury
         restE8s : Nat; // for the team (#OwnCycles) or the CMC (#Cmc)
         source : CyclesSaleSource;
         cmcBlock : ?Nat64; // the transfer to the CMC, once made
+        cmcRefunded : Bool; // notify_top_up answered #Refunded: the ICP minus a fee is back in the subaccount
         cyclesOwed : Nat; // known from the start for #OwnCycles, after notify_top_up for #Cmc
         delivered : Bool;
         treasuryPaid : Bool;
