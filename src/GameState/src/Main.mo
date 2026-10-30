@@ -10143,10 +10143,14 @@ persistent actor class GameStateCanister() = this {
                                     putCyclesSale(sale);
                                     null;
                                 };
-                                case (#Err(#Refunded(_))) {
+                                case (#Err(#Refunded({ block_index = ?_ }))) {
                                     sale := { sale with cmcRefunded = true };
                                     putCyclesSale(sale);
                                     ?"The CMC refunded the top-up: close the sale with closeCyclesSaleAdmin";
+                                };
+                                // No refund block: no ICP came back, so the sale can't be closed from the subaccount
+                                case (#Err(#Refunded(refund))) {
+                                    ?("The CMC refunded the top-up without a refund block: check it by hand: " # debug_show (refund));
                                 };
                                 case (#Err(error)) { ?("CMC notify_top_up failed: " # debug_show(error)) };
                             };
