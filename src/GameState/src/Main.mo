@@ -10032,12 +10032,9 @@ persistent actor class GameStateCanister() = this {
         switch (await* transferFromCyclesSales({ owner = Principal.fromText(TREASURY_CANISTER_ID); subaccount = null }, amountE8s, null)) {
             case (#Err(error)) { return ?("Treasury transfer failed: " # error); };
             case (#Ok(blockIndex)) {
+                // Not awaited, so the buyer never waits on the Treasury; bounded, so it can't keep GameState from stopping
                 let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
-                try {
-                    ignore await (with timeout = 300) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
-                } catch (e) {
-                    D.print("GameState: payTreasuryFromCyclesSales - Failed to notify treasury canister: " # Error.message(e));
-                };
+                ignore (with timeout = 300) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
                 return null;
             };
         };
@@ -10378,6 +10375,7 @@ persistent actor class GameStateCanister() = this {
         try {
             switch (await* transferToTeamFromCyclesSales(sweepE8s, paymentTransactionBlockId)) {
                 case (#Err(error)) {
+                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error) });
                     return #Err(#Other("Closing failed: " # error));
                 };
                 case (#Ok(teamBlockIndex)) {
@@ -10385,7 +10383,7 @@ persistent actor class GameStateCanister() = this {
                     let closed : Types.ClosedCyclesSale = { sale = { sale with inFlight = false; updatedAt = now }; sweptE8s = sweepE8s; teamBlockIndex; closedAt = now };
                     closedCyclesSales := Trie.put(closedCyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal, closed).0;
                     removeCyclesSale(paymentTransactionBlockId);
-                    D.print("GameState: closeCyclesSaleAdmin - " # debug_show (closed));
+                    D.print("GameState: closeCyclesSaleAdmin - closed cycles sale " # Nat64.toText(paymentTransactionBlockId) # ", " # Nat.toText(sweepE8s) # " e8s to the team in block " # Nat64.toText(teamBlockIndex));
                     return #Ok(closed);
                 };
             };
