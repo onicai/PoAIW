@@ -470,13 +470,13 @@ Admin settings (controller only):
 |----------------------------------|----------------------------------------------------------------------------------------------|--------------|
 | `togglePauseCyclesTopupAdmin`    | Pause switch, on top of `PAUSE_PROTOCOL`                                                     | paused       |
 | `setCyclesRecipientAccessAdmin`  | `#Whitelist`: only enabled registry entries. `#Open`: any recipient, except disabled entries | `#Whitelist` |
-| `addCyclesRecipientAdmin`        | Add (or rename) a recipient, enabled                                                         |              |
+| `addCyclesRecipientAdmin`        | Add a recipient (enabled), or rename one (keeps its enabled state)                           |              |
 | `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient; a disabled canister also blocks the accounts it owns          |              |
 | `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
 | `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0.01 ICP <= minE8s <= maxE8s <= 100 ICP`                            | 0.1 - 10 ICP |
 
-The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. `buyCycles` refuses a mAIner as recipient: mAIners are topped up with `topUpCyclesForAnyMainerAgent`.
+The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. `buyCycles` refuses a mAIner as recipient, also as the owner of a cycles ledger account: mAIners are topped up with `topUpCyclesForAnyMainerAgent`.
 
 Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused) and `getCyclesTopupStats()` (delivered top-ups only). The ICP/XDR rate behind the quote is refreshed every 10 minutes while cycles top-ups are not paused.
 
@@ -497,7 +497,7 @@ dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = 
 ### Scenario 9 — The `buyCycles` block can't be redeemed again
 
 ```bash
-dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent "(record { canisterAddress = \"<a mAIner>\"; paymentTransactionBlockId = <block from scenario 8> : nat64 })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent "(record { mainerAgentAddress = \"<a mAIner>\"; paymentTransactionBlockId = <block from scenario 8> : nat64 })"
 # expect: Err(Other("Already redeemed payment block <block>"))
 ```
 

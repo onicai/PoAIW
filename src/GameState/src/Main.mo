@@ -275,6 +275,7 @@ persistent actor class GameStateCanister() = this {
 
     // A cycles top-up also pays the ledger fees of GameState's transfers to the CMC and the treasury
     transient let ICP_LEDGER_FEE_E8S : Nat = 10_000;
+    transient let MAX_TREASURY_DISBURSEMENT_E8S : Nat = 10 * 100_000_000;
 
     private func cyclesTopUpConvertE8s(e8s : Nat) : Nat {
         let feeCut = protocolFeeCut(e8s);
@@ -468,8 +469,7 @@ persistent actor class GameStateCanister() = this {
         };
         D.print("GameState: disburseIncomingFundsToTreasury - amountToDisburse: " # debug_show(amountToDisburse)); 
         // amountToDisburse is in e8s
-        let E8S_PER_ICP : Nat = 100_000_000; // 10^8 e8s per ICP
-        if (amountToDisburse > 10 * E8S_PER_ICP) {
+        if (amountToDisburse > MAX_TREASURY_DISBURSEMENT_E8S) {
             // Block big disbursements as a security measurement
             return #Err(#Unauthorized);
         };
@@ -7617,7 +7617,6 @@ persistent actor class GameStateCanister() = this {
     transient let MAX_CYCLES_TOPUP_LIMIT_E8S : Nat = 100 * 100_000_000;
     // Leaves an amount to convert after the fee cut and the ledger fees
     transient let MIN_CYCLES_TOPUP_LIMIT_E8S : Nat = 1_000_000;
-    transient let MAX_TREASURY_DISBURSEMENT_E8S : Nat = 10 * 100_000_000;
 
     var cyclesTopupStats : Types.CyclesTopupStats = { topUps = 0; icpPaidE8s = 0; cyclesSold = 0 };
 
@@ -7800,27 +7799,30 @@ persistent actor class GameStateCanister() = this {
 
     // One call: pulls amountE8s with icrc2_transfer_from, then delivers the cycles. The caller
     // first approves GameState for amountE8s plus the ICP ledger fee.
+    private func checkBuyCycles(caller : Principal, buyInput : Types.BuyCyclesInput) : ?Types.ApiError {
+        switch (checkCyclesTopup(caller, buyInput.recipient)) {
+            case (?error) { ?error };
+            case (null) { checkCyclesTopupAmount(buyInput.amountE8s) };
+        };
+    };
+
     public shared (msg) func buyCycles(buyInput : Types.BuyCyclesInput) : async Types.BuyCyclesResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        switch (buyInput.recipient) {
-            case (#Canister(canisterId)) {
-                if (getMainerAgentCanister(Principal.toText(canisterId)) != null) {
-                    return #Err(#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent"));
-                };
-            };
-            case (#Account(_)) {};
+        if (getMainerAgentCanister(Principal.toText(cyclesRecipientOwner(buyInput.recipient))) != null) {
+            return #Err(#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent"));
         };
-        switch (checkCyclesTopup(msg.caller, buyInput.recipient)) {
-            case (?error) { return #Err(error); };
-            case (null) {};
-        };
-        switch (checkCyclesTopupAmount(buyInput.amountE8s)) {
+        switch (checkBuyCycles(msg.caller, buyInput)) {
             case (?error) { return #Err(error); };
             case (null) {};
         };
         switch (await* probeCyclesRecipient(buyInput.recipient)) {
+            case (?error) { return #Err(error); };
+            case (null) {};
+        };
+        // An admin may have paused, disabled or changed the limits during the probe
+        switch (checkBuyCycles(msg.caller, buyInput)) {
             case (?error) { return #Err(error); };
             case (null) {};
         };
@@ -7908,12 +7910,18 @@ persistent actor class GameStateCanister() = this {
             case (null) {};
         };
         let key = cyclesRecipientKey(recipientInput.recipient);
-        cyclesRecipientsStorage.put(key, {
-            recipient = recipientInput.recipient;
-            name = recipientInput.name;
-            enabled = true;
-            addedAt = Nat64.fromNat(Int.abs(Time.now()));
-        });
+        let entry : Types.CyclesRecipientEntry = switch (cyclesRecipientsStorage.get(key)) {
+            case (?existing) { { existing with name = recipientInput.name } };
+            case (null) {
+                {
+                    recipient = recipientInput.recipient;
+                    name = recipientInput.name;
+                    enabled = true;
+                    addedAt = Nat64.fromNat(Int.abs(Time.now()));
+                };
+            };
+        };
+        cyclesRecipientsStorage.put(key, entry);
         return #Ok({ auth = "You added cycles recipient " # key });
     };
 
