@@ -10319,7 +10319,12 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         switch (await* processCyclesSale(paymentTransactionBlockId)) {
-            case (#Ok(sale)) { #Ok({ sale with inFlight = false }) };
+            case (#Ok(sale)) {
+                switch (getCyclesSale(paymentTransactionBlockId)) {
+                    case (?stored) { #Ok(stored) };
+                    case (null) { #Ok({ sale with inFlight = false }) };
+                };
+            };
             case (#Err(error)) { #Err(error) };
         };
     };
