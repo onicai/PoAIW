@@ -9816,6 +9816,7 @@ persistent actor class GameStateCanister() = this {
     // Stable Tries, so the upgrade hooks don't need to change
     var cyclesRecipients : Trie.Trie<Text, Types.CyclesRecipientEntry> = Trie.empty();
     var cyclesSales : Trie.Trie<Text, Types.CyclesSale> = Trie.empty();
+    var closedCyclesSales : Trie.Trie<Text, Types.ClosedCyclesSale> = Trie.empty();
 
     private func cyclesTrieKey(key : Text) : Trie.Key<Text> {
         { hash = Text.hash(key); key };
@@ -10046,19 +10047,26 @@ persistent actor class GameStateCanister() = this {
         if (not DISBURSE_FUNDS_TO_TEAM) {
             return ?"Disbursing to the team is off";
         };
+        switch (await* transferToTeamFromCyclesSales(amountE8s, 42)) {
+            case (#Ok(_)) { null };
+            case (#Err(error)) { ?error };
+        };
+    };
+
+    private func transferToTeamFromCyclesSales(amountE8s : Nat, memo : Nat64) : async* Types.Result<Nat64, Text> {
         if (amountE8s > MAX_CYCLES_SALE_TEAM_E8S) {
-            return ?("The team amount " # Nat.toText(amountE8s) # " is above the disbursement cap");
+            return #Err("The team amount " # Nat.toText(amountE8s) # " is above the disbursement cap");
         };
         if (Utils.bytesToText(Blob.toArray(TEAM_WALLET_ADDRESS)) != TEAM_WALLET_ICP_NATIVE_ACCOUNT_IDENTIFIER) {
-            return ?"Team wallet account derivation mismatch";
+            return #Err("Team wallet account derivation mismatch");
         };
         try {
-            switch (await ICP_LEDGER_ACTOR.transfer({ to = TEAM_WALLET_ADDRESS; fee = { e8s = Nat64.fromNat(ICP_LEDGER_FEE_E8S) }; memo = 42; from_subaccount = ?CYCLES_SALES_SUBACCOUNT; created_at_time = null; amount = { e8s = Nat64.fromNat(amountE8s) } })) {
-                case (#Ok(_)) { return null; };
-                case (#Err(error)) { return ?("Team transfer failed: " # debug_show(error)); };
+            switch (await ICP_LEDGER_ACTOR.transfer({ to = TEAM_WALLET_ADDRESS; fee = { e8s = Nat64.fromNat(ICP_LEDGER_FEE_E8S) }; memo; from_subaccount = ?CYCLES_SALES_SUBACCOUNT; created_at_time = null; amount = { e8s = Nat64.fromNat(amountE8s) } })) {
+                case (#Ok(blockIndex)) { #Ok(blockIndex) };
+                case (#Err(error)) { #Err("Team transfer failed: " # debug_show(error)) };
             };
         } catch (e) {
-            return ?("Team transfer failed: " # Error.message(e));
+            #Err("Team transfer failed: " # Error.message(e));
         };
     };
 
@@ -10324,6 +10332,16 @@ persistent actor class GameStateCanister() = this {
         return #Ok(Iter.toArray(Iter.map<(Text, Types.CyclesSale), Types.CyclesSale>(Trie.iter(cyclesSales), func((_, sale)) { sale })));
     };
 
+    public query (msg) func getClosedCyclesSalesAdmin() : async Types.ClosedCyclesSalesResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(Iter.toArray(Iter.map<(Text, Types.ClosedCyclesSale), Types.ClosedCyclesSale>(Trie.iter(closedCyclesSales), func((_, closed)) { closed })));
+    };
+
     public shared (msg) func retryCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.Result<Types.CyclesSale, Types.ApiError> {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
@@ -10335,11 +10353,11 @@ persistent actor class GameStateCanister() = this {
     };
 
     // The way out for a sale that can't be delivered, e.g. a recipient deleted after the probe:
-    // sends the sale's ICP minus the ledger fees to the team wallet and closes the sale. The team
-    // refunds the payer by hand, from the returned record (caller, fromSubaccount, amountE8s).
+    // sends the sale's ICP minus the ledger fees to the team wallet, regardless of DISBURSE_FUNDS_TO_TEAM,
+    // and moves the sale to closedCyclesSales. The team refunds the payer by hand from that record.
     // Only while the sale's ICP is in the cycles-sales subaccount: before any transfer out, or
     // after the CMC refunded it (then minus the fees of the CMC transfer and of its refund too).
-    public shared (msg) func closeCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.Result<Types.CyclesSale, Types.ApiError> {
+    public shared (msg) func closeCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.ClosedCyclesSaleResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
@@ -10358,15 +10376,18 @@ persistent actor class GameStateCanister() = this {
         let sweepE8s : Nat = sale.amountE8s - Nat.min(sale.amountE8s, feesE8s);
         putCyclesSale({ sale with inFlight = true });
         try {
-            switch (await* payTeamFromCyclesSales(sweepE8s)) {
-                case (?error) {
-                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error) });
+            switch (await* transferToTeamFromCyclesSales(sweepE8s, paymentTransactionBlockId)) {
+                case (#Err(error)) {
+                    let previous = switch (sale.lastError) { case (?text) { " (was: " # text # ")" }; case (null) { "" } };
+                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error # previous) });
                     return #Err(#Other("Closing failed: " # error));
                 };
-                case (null) {
+                case (#Ok(teamBlockIndex)) {
+                    let now = Nat64.fromNat(Int.abs(Time.now()));
+                    let closed : Types.ClosedCyclesSale = { sale = { sale with inFlight = false; updatedAt = now }; sweptE8s = sweepE8s; teamBlockIndex; closedAt = now };
+                    closedCyclesSales := Trie.put(closedCyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal, closed).0;
                     removeCyclesSale(paymentTransactionBlockId);
-                    D.print("GameState: closeCyclesSaleAdmin - sent " # Nat.toText(sweepE8s) # " e8s to the team for " # debug_show (sale));
-                    return #Ok({ sale with inFlight = false; updatedAt = Nat64.fromNat(Int.abs(Time.now())) });
+                    return #Ok(closed);
                 };
             };
         } finally {

@@ -662,6 +662,18 @@ module Types {
 
     public type CyclesSalesResult = Result<[CyclesSale], ApiError>;
 
+    // A sale closed with closeCyclesSaleAdmin: sweptE8s went to the team wallet in teamBlockIndex
+    // (memo = the payment block), for the team to refund the payer by hand
+    public type ClosedCyclesSale = {
+        sale : CyclesSale;
+        sweptE8s : Nat;
+        teamBlockIndex : Nat64;
+        closedAt : Nat64;
+    };
+
+    public type ClosedCyclesSaleResult = Result<ClosedCyclesSale, ApiError>;
+    public type ClosedCyclesSalesResult = Result<[ClosedCyclesSale], ApiError>;
+
     public type PriceRecord = {
         price : Nat64;
     };

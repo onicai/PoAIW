@@ -2874,6 +2874,7 @@ def call(method: str, argument: str, network: str) -> str:
         ("retryCyclesSaleAdmin", "(1 : nat64)"),
         ("getCyclesSalesBalanceAdmin", "()"),
         ("closeCyclesSaleAdmin", "(1 : nat64)"),
+        ("getClosedCyclesSalesAdmin", "()"),
     ],
 )
 def test__cycles_for_dapps_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
@@ -2961,6 +2962,11 @@ def test__getCyclesTopupStats(network: str) -> None:
 def test__getCyclesSalesAdmin(network: str) -> None:
     """No buyCycles payment is waiting to be settled."""
     assert call("getCyclesSalesAdmin", "()", network) == "(variant { Ok = vec {} })"
+
+
+def test__getClosedCyclesSalesAdmin(network: str) -> None:
+    """No buyCycles sale has been closed."""
+    assert call("getClosedCyclesSalesAdmin", "()", network) == "(variant { Ok = vec {} })"
 
 
 def test__retryCyclesSaleAdmin_unknown(network: str) -> None:
