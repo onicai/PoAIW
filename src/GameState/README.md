@@ -470,7 +470,7 @@ Admin settings (controller only):
 |----------------------------------|----------------------------------------------------------------------------------------------|--------------|
 | `togglePauseCyclesTopupAdmin`    | Pause switch, on top of `PAUSE_PROTOCOL`                                                     | paused       |
 | `setCyclesRecipientAccessAdmin`  | `#Whitelist`: only enabled registry entries. `#Open`: any recipient, except disabled entries | `#Whitelist` |
-| `addCyclesRecipientAdmin`        | Add a recipient (enabled), or rename one (keeps its enabled state)                           |              |
+| `addCyclesRecipientAdmin`        | Add a recipient (enabled), or rename one (keeps its enabled state); refuses a mAIner         |              |
 | `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient; a disabled canister also blocks the accounts it owns          |              |
 | `removeCyclesRecipientAdmin`     | Remove a recipient                                                                           |              |
 | `getCyclesRecipientsAdmin`       | List the registry                                                                            |              |
