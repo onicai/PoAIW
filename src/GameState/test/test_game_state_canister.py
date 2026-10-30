@@ -2939,7 +2939,6 @@ def call(method: str, argument: str, network: str) -> str:
 @pytest.mark.parametrize(
     "method, argument",
     [
-        ("topUpCyclesForAnyCanister", '(record { canisterAddress = "ryjl3-tyaaa-aaaaa-aaaba-cai"; paymentTransactionBlockId = 1 : nat64 })'),
         ("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 100_000_000 : nat; fromSubaccount = null }})"),
         ("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})'),
         ("removeCyclesRecipientAdmin", CYCLES_RECIPIENT),
@@ -3006,9 +3005,9 @@ def test__setCyclesTopupLimitsAdmin(network: str) -> None:
     assert "variant { Ok" in response
 
 
-def test__topUpCyclesForAnyCanister_not_whitelisted(network: str) -> None:
-    """A canister that is not a registered cycles recipient is refused in Whitelist mode."""
-    response = call("topUpCyclesForAnyCanister", '(record { canisterAddress = "ryjl3-tyaaa-aaaaa-aaaba-cai"; paymentTransactionBlockId = 1 : nat64 })', network)
+def test__buyCycles_not_whitelisted(network: str) -> None:
+    """A canister that is not a registered cycles recipient is refused in Whitelist mode, before any payment."""
+    response = call("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 100_000_000 : nat; fromSubaccount = null }})", network)
     assert "is not whitelisted" in response
 
 
@@ -3017,7 +3016,7 @@ def test__buyCycles_amount_out_of_range(network: str) -> None:
     call("addCyclesRecipientAdmin", f'(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; name = "test" }})', network)
     try:
         response = call("buyCycles", f"(record {{ recipient = {CYCLES_RECIPIENT[1:-1]}; amountE8s = 1 : nat; fromSubaccount = null }})", network)
-        assert "The amount must be at least" in response
+        assert "The amount must be between" in response
     finally:
         call("removeCyclesRecipientAdmin", CYCLES_RECIPIENT, network)
 

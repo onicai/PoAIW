@@ -5562,12 +5562,6 @@ persistent actor class GameStateCanister() = this {
                                     case (_) { return #Err(#Other("Unsupported")); }
                                 };                             
                             };
-                            case (#CyclesTopUp(recipient)) {
-                                switch (checkBoundMemo(retrievedTransaction.icrc1_memo, ?cyclesRecipientOwner(recipient), "cycles recipient " # cyclesRecipientKey(recipient), requireBoundMemo, blockIdText)) {
-                                    case (?error) { return #Err(error); };
-                                    case (null) {};
-                                };
-                            };
                             case (#MainerTopUp(targetAddress)) {
                                 D.print("GameState: verifyIncomingPayment - #MainerTopUp targetAddress: " # targetAddress);
                                 // PHASE 1: the gated endpoint (requireBoundMemo = false) still accepts legacy
@@ -7558,14 +7552,10 @@ persistent actor class GameStateCanister() = this {
     // no ownership check, no owner-scoped lookup. Double-spend protection still
     // applies via reserveBlock, and redeemBlock before the funds are handled.
     public shared (msg) func topUpCyclesForAnyMainerAgent(mainerTopUpInfo : Types.MainerAgentTopUpByAddressInput) : async Types.TopUpResult {
-        await* topUpAnyMainerAgent(msg.caller, mainerTopUpInfo);
-    };
-
-    private func topUpAnyMainerAgent(caller : Principal, mainerTopUpInfo : Types.MainerAgentTopUpByAddressInput) : async* Types.TopUpResult {
-        if (Principal.isAnonymous(caller)) {
+        if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
         D.print("GameState: topUpCyclesForAnyMainerAgent - mainerTopUpInfo: "# debug_show(mainerTopUpInfo));
@@ -7594,7 +7584,7 @@ persistent actor class GameStateCanister() = this {
                         case (_) { return #Err(#Other("Unsupported")); }
                     };
                     switch (await processTopUpCyclesForMainer({
-                        caller;
+                        caller = msg.caller;
                         paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                         mainerEntry;
                         requireBoundMemo = true;
@@ -7730,21 +7720,12 @@ persistent actor class GameStateCanister() = this {
         Nat.min(MAX_CYCLES_TOPUP_E8S, MAX_TREASURY_DISBURSEMENT_E8S * 100 / protocolOperationFeesCut);
     };
 
-    // The block flow checks only the minimum: below it, the CMC conversion isn't worth its ledger fee.
-    // Above the maximum the payment is still handled; only the fee cut can't reach the treasury.
-    private func checkCyclesTopupMinimum(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s < MIN_CYCLES_TOPUP_E8S or cyclesTopUpConvertE8s(amountE8s) == 0) {
-            return ?#Other("The amount must be at least " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " e8s");
+    // Checked before the payment is taken
+    private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
+        if (amountE8s < MIN_CYCLES_TOPUP_E8S or amountE8s > maxCyclesTopupE8s() or cyclesTopUpConvertE8s(amountE8s) == 0) {
+            return ?#Other("The amount must be between " # Nat.toText(MIN_CYCLES_TOPUP_E8S) # " and " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
         };
         return null;
-    };
-
-    // buyCycles checks this before it takes the payment
-    private func checkCyclesTopupAmount(amountE8s : Nat) : ?Types.ApiError {
-        if (amountE8s > maxCyclesTopupE8s()) {
-            return ?#Other("The amount must be at most " # Nat.toText(maxCyclesTopupE8s()) # " e8s");
-        };
-        return checkCyclesTopupMinimum(amountE8s);
     };
 
     // Before any payment is taken: a canister that doesn't exist rejects a deposit of 0 cycles
@@ -7780,7 +7761,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Redeems the verified payment, converts it to cycles with the CMC and delivers them.
+    // Redeems the payment buyCycles just took, converts it to cycles with the CMC and delivers them.
     // async*, so the redeem happens in the caller's message, before any other await.
     private func processCyclesTopUp(paymentEntry : Types.RedeemedTransactionBlock, recipient : Types.CyclesRecipient) : async* Types.Result<Nat, Types.ApiError> {
         if (not redeemBlock(#ICP, paymentEntry)) {
@@ -7814,70 +7795,6 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Tops up any canister with a paid ICP block, like topUpCyclesForAnyMainerAgent does for mAIners.
-    // A mAIner takes exactly the topUpCyclesForAnyMainerAgent path. Any other canister must be a
-    // cycles recipient (CYCLES_RECIPIENT_ACCESS), and the payment memo must bind to it.
-    public shared (msg) func topUpCyclesForAnyCanister(topUpInput : Types.CanisterTopUpInput) : async Types.CanisterTopUpResult {
-        if (Principal.isAnonymous(msg.caller)) {
-            return #Err(#Unauthorized);
-        };
-        // Traps on a malformed address, before any state change
-        let canisterId = Principal.fromText(topUpInput.canisterAddress);
-        let canisterAddress = Principal.toText(canisterId);
-        switch (getMainerAgentCanister(canisterAddress)) {
-            case (?_) {
-                switch (await* topUpAnyMainerAgent(msg.caller, { paymentTransactionBlockId = topUpInput.paymentTransactionBlockId; mainerAgentAddress = canisterAddress })) {
-                    case (#Ok(result)) { return #Ok({ cyclesAdded = result.cyclesAdded; canisterAddress = result.mainerAgentAddress }); };
-                    case (#Err(error)) { return #Err(error); };
-                };
-            };
-            case (null) {};
-        };
-
-        let recipient : Types.CyclesRecipient = #Canister(canisterId);
-        switch (checkCyclesTopup(msg.caller, recipient)) {
-            case (?error) { return #Err(error); };
-            case (null) {};
-        };
-        let transactionToVerify = topUpInput.paymentTransactionBlockId;
-        switch (reserveBlock(#ICP, transactionToVerify)) {
-            case (?error) { return #Err(error); };
-            case (null) {};
-        };
-        try {
-            let paymentEntry : Types.RedeemedTransactionBlock = {
-                paymentTransactionBlockId = transactionToVerify;
-                creationTimestamp = Nat64.fromNat(Int.abs(Time.now()));
-                redeemedBy = msg.caller;
-                redeemedFor = #CyclesTopUp(recipient);
-                amount = 0; // set below, once verified
-            };
-            let amountPaid = switch (await verifyIncomingPayment(paymentEntry, true, false)) {
-                case (#Err(error)) { return #Err(error); };
-                case (#Ok(verification)) {
-                    if (not verification.verified) {
-                        return #Err(#Other("Payment couldn't be verified"));
-                    };
-                    verification.amountPaid;
-                };
-            };
-            switch (checkCyclesTopupMinimum(amountPaid)) {
-                case (?error) { return #Err(error); };
-                case (null) {};
-            };
-            switch (await* probeCyclesRecipient(recipient)) {
-                case (?error) { return #Err(error); };
-                case (null) {};
-            };
-            switch (await* processCyclesTopUp({ paymentEntry with amount = amountPaid }, recipient)) {
-                case (#Ok(cyclesAdded)) { return #Ok({ cyclesAdded; canisterAddress }); };
-                case (#Err(error)) { return #Err(error); };
-            };
-        } finally {
-            releaseBlock(#ICP, transactionToVerify);
-        };
-    };
-
     // First byte of the icrc1_memo of a buyCycles payment, followed by the recipient's owner
     transient let MEMO_BUY_CYCLES_MARKER : Nat8 = 0xAE;
 
@@ -7890,7 +7807,7 @@ persistent actor class GameStateCanister() = this {
         switch (buyInput.recipient) {
             case (#Canister(canisterId)) {
                 if (getMainerAgentCanister(Principal.toText(canisterId)) != null) {
-                    return #Err(#Other("Top up a mAIner with topUpCyclesForAnyCanister or topUpCyclesForAnyMainerAgent"));
+                    return #Err(#Other("Top up a mAIner with topUpCyclesForAnyMainerAgent"));
                 };
             };
             case (#Account(_)) {};

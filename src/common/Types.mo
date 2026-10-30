@@ -571,18 +571,6 @@ module Types {
         maxE8s : Nat;
     };
 
-    public type CanisterTopUpInput = {
-        paymentTransactionBlockId : Nat64;
-        canisterAddress : Text;
-    };
-
-    public type CanisterTopUpRecord = {
-        cyclesAdded : Nat;
-        canisterAddress : Text;
-    };
-
-    public type CanisterTopUpResult = Result<CanisterTopUpRecord, ApiError>;
-
     // buyCycles pulls amountE8s from the caller's account with icrc2_transfer_from, so the caller
     // first approves GameState for amountE8s plus the ledger fee
     public type BuyCyclesInput = {
