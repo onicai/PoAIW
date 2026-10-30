@@ -10076,10 +10076,11 @@ persistent actor class GameStateCanister() = this {
         sale := { sale with inFlight = true; lastError = null };
         putCyclesSale(sale);
         try {
-            // GameState's balance dropped since the sale was recorded: convert at the CMC instead
+            // Never below the buffer. The ICP stays in the subaccount: retry later, or refund.
             if (not sale.delivered and sale.source == #OwnCycles and Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + sale.cyclesOwed) {
-                sale := { sale with source = #Cmc; cyclesOwed = 0; teamPaid = true };
+                sale := { sale with lastError = ?"GameState's cycles balance is too low to deliver from its own balance" };
                 putCyclesSale(sale);
+                return #Ok(sale);
             };
             if (sale.source == #Cmc and sale.cmcBlock == null) {
                 let cmcAccount : TokenLedger.Account = { owner = Principal.fromActor(CMC_ACTOR); subaccount = ?PROTOCOL_SUBACCOUNT };
