@@ -10093,7 +10093,13 @@ persistent actor class GameStateCanister() = this {
                     case (null) { #Ok({ sale with inFlight = false; updatedAt = Nat64.fromNat(Int.abs(Time.now())) }) };
                 };
             };
-            case (#Err(error)) { #Err(error) };
+            // A sale whose cycles were delivered is reported as delivered, even if a later step failed
+            case (#Err(error)) {
+                switch (getCyclesSale(paymentTransactionBlockId)) {
+                    case (?stored) { if (stored.delivered) { #Ok(stored) } else { #Err(error) } };
+                    case (null) { #Err(error) };
+                };
+            };
         };
     };
 
@@ -10308,14 +10314,6 @@ persistent actor class GameStateCanister() = this {
                 return notDelivered(switch (sale.lastError) { case (?text) { text }; case (null) { "" } });
             };
             case (#Err(error)) {
-                switch (getCyclesSale(paymentTransactionBlockId)) {
-                    case (?stored) {
-                        if (stored.delivered) {
-                            return #Ok({ cyclesAdded = stored.cyclesOwed; paymentTransactionBlockId });
-                        };
-                    };
-                    case (null) {};
-                };
                 return notDelivered(switch (error) { case (#Other(text)) { text }; case (_) { debug_show (error) } });
             };
         };
