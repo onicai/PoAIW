@@ -10177,7 +10177,7 @@ persistent actor class GameStateCanister() = this {
                 return #Ok(sale);
             };
             removeCyclesSale(paymentTransactionBlockId);
-            return #Ok({ sale with inFlight = false });
+            return #Ok(sale);
         } finally {
             switch (getCyclesSale(paymentTransactionBlockId)) {
                 case (?open) { putCyclesSale({ open with inFlight = false }) };
@@ -10318,7 +10318,10 @@ persistent actor class GameStateCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        return await* processCyclesSale(paymentTransactionBlockId);
+        switch (await* processCyclesSale(paymentTransactionBlockId)) {
+            case (#Ok(sale)) { #Ok({ sale with inFlight = false }) };
+            case (#Err(error)) { #Err(error) };
+        };
     };
 
     // The way out for a sale that can't be delivered, e.g. a recipient deleted after the probe:
