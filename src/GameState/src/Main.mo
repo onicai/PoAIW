@@ -10293,15 +10293,17 @@ persistent actor class GameStateCanister() = this {
             createdAt = now;
             updatedAt = now;
         });
+        func notDelivered(detail : Text) : Types.BuyCyclesResult {
+            #Err(#Other("Payment received in block " # Nat64.toText(paymentTransactionBlockId) # ", but the cycles were not delivered yet. It is recorded for a retry by an admin: " # detail));
+        };
         switch (await* processCyclesSale(paymentTransactionBlockId)) {
             case (#Ok(sale)) {
                 if (sale.delivered) {
                     return #Ok({ cyclesAdded = sale.cyclesOwed; paymentTransactionBlockId });
                 };
-                let error = switch (sale.lastError) { case (?text) { text }; case (null) { "" } };
-                return #Err(#Other("Payment received in block " # Nat64.toText(paymentTransactionBlockId) # ", but the cycles were not delivered yet. It is recorded for a retry by an admin: " # error));
+                return notDelivered(switch (sale.lastError) { case (?text) { text }; case (null) { "" } });
             };
-            case (#Err(error)) { return #Err(error); };
+            case (#Err(error)) { return notDelivered(debug_show (error)); };
         };
     };
 
