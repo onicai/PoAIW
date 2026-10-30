@@ -9893,8 +9893,8 @@ persistent actor class GameStateCanister() = this {
                 };
             };
             case (#Account({ owner; subaccount })) {
-                if (Principal.isAnonymous(owner)) {
-                    return ?#Other("The anonymous principal can't own a cycles ledger account");
+                if (Principal.isAnonymous(owner) or Principal.equal(owner, Principal.fromActor(this))) {
+                    return ?#Other(Principal.toText(owner) # " can't own a cycles ledger account that receives cycles");
                 };
                 switch (subaccount) {
                     case (?bytes) {
@@ -10117,6 +10117,11 @@ persistent actor class GameStateCanister() = this {
                 };
                 case (_) {};
             };
+            if (not sale.delivered and sale.source == #OwnCycles and Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + sale.cyclesOwed) {
+                sale := { sale with lastError = ?"GameState's cycles balance is too low to deliver from its own balance" };
+                putCyclesSale(sale);
+                return #Ok(sale);
+            };
             if (not sale.delivered) {
                 switch (await* deliverCycles(sale.recipient, sale.cyclesOwed)) {
                     case (?error) {
@@ -10135,13 +10140,11 @@ persistent actor class GameStateCanister() = this {
                     };
                 };
             };
+            // The treasury and the team are paid independently: one failing doesn't hold up the other
+            var disburseErrors : [Text] = [];
             if (not sale.treasuryPaid) {
                 switch (await* payTreasuryFromCyclesSales(sale.cutE8s)) {
-                    case (?error) {
-                        sale := { sale with lastError = ?error };
-                        putCyclesSale(sale);
-                        return #Ok(sale);
-                    };
+                    case (?error) { disburseErrors := Array.append(disburseErrors, [error]) };
                     case (null) {
                         sale := { sale with treasuryPaid = true };
                         putCyclesSale(sale);
@@ -10150,16 +10153,17 @@ persistent actor class GameStateCanister() = this {
             };
             if (not sale.teamPaid) {
                 switch (await* payTeamFromCyclesSales(sale.restE8s)) {
-                    case (?error) {
-                        sale := { sale with lastError = ?error };
-                        putCyclesSale(sale);
-                        return #Ok(sale);
-                    };
+                    case (?error) { disburseErrors := Array.append(disburseErrors, [error]) };
                     case (null) {
                         sale := { sale with teamPaid = true };
                         putCyclesSale(sale);
                     };
                 };
+            };
+            if (disburseErrors.size() > 0) {
+                sale := { sale with lastError = ?Text.join("; ", disburseErrors.vals()) };
+                putCyclesSale(sale);
+                return #Ok(sale);
             };
             removeCyclesSale(paymentTransactionBlockId);
             return #Ok({ sale with inFlight = false });
@@ -10194,6 +10198,9 @@ persistent actor class GameStateCanister() = this {
             case (?error) { return #Err(error); };
             case (null) {};
         };
+        // Fixed before the pull's await, so the amounts match the limits just checked
+        let cutE8s = cyclesSaleCutE8s(buyInput.amountE8s);
+        let restE8s = cyclesSaleRestE8s(buyInput.amountE8s);
         let memo = Blob.fromArray(Array.append<Nat8>([MEMO_BUY_CYCLES_MARKER], Blob.toArray(Principal.toBlob(cyclesRecipientOwner(buyInput.recipient)))));
         let transferResult = try {
             await ICP_LEDGER_ACTOR.icrc2_transfer_from({
@@ -10213,8 +10220,6 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(blockIndex)) { Nat64.fromNat(blockIndex) };
         };
         // From here on the record holds the payment, before any other await
-        let cutE8s = cyclesSaleCutE8s(buyInput.amountE8s);
-        let restE8s = cyclesSaleRestE8s(buyInput.amountE8s);
         let cyclesAtRate = icpToCycles(restE8s, icpXdrRate.xdr_permyriad_per_icp);
         let source : Types.CyclesSaleSource = if (Cycles.balance() >= PROTOCOL_CYCLES_BALANCE_BUFFER + cyclesAtRate) { #OwnCycles } else { #Cmc };
         let now = Nat64.fromNat(Int.abs(Time.now()));
@@ -10301,6 +10306,41 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         return await* processCyclesSale(paymentTransactionBlockId);
+    };
+
+    // The way out for a sale that can't be delivered, e.g. a recipient deleted after the probe:
+    // returns amountE8s to the buyer's default account from the cycles-sales subaccount and
+    // closes the sale. Only while the sale's ICP is still in the subaccount: before delivery, and
+    // before any transfer to the CMC.
+    public shared (msg) func refundCyclesSaleAdmin(paymentTransactionBlockId : Nat64, amountE8s : Nat) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let sale = switch (getCyclesSale(paymentTransactionBlockId)) {
+            case (null) { return #Err(#InvalidId); };
+            case (?existing) { existing };
+        };
+        if (sale.inFlight or sale.delivered or sale.cmcBlock != null) {
+            return #Err(#Other("Cycles sale " # Nat64.toText(paymentTransactionBlockId) # " is being processed, already delivered, or already sent to the CMC"));
+        };
+        if (amountE8s + ICP_LEDGER_FEE_E8S > sale.amountE8s) {
+            return #Err(#Other("The refund plus the ledger fee must not exceed the payment of " # Nat.toText(sale.amountE8s) # " e8s"));
+        };
+        putCyclesSale({ sale with inFlight = true });
+        let refund = await* transferFromCyclesSales({ owner = sale.caller; subaccount = null }, amountE8s, null);
+        switch (refund) {
+            case (#Err(error)) {
+                putCyclesSale({ sale with inFlight = false; lastError = ?("Refund failed: " # error) });
+                return #Err(#Other("Refund failed: " # error));
+            };
+            case (#Ok(blockIndex)) {
+                removeCyclesSale(paymentTransactionBlockId);
+                return #Ok({ auth = "You refunded " # Nat.toText(amountE8s) # " e8s for cycles sale " # Nat64.toText(paymentTransactionBlockId) # " in block " # Nat64.toText(blockIndex) });
+            };
+        };
     };
 
     // The ICP of unsettled sales, plus the ledger fees still to pay

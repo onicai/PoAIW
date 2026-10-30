@@ -2873,6 +2873,7 @@ def call(method: str, argument: str, network: str) -> str:
         ("getCyclesSalesAdmin", "()"),
         ("retryCyclesSaleAdmin", "(1 : nat64)"),
         ("getCyclesSalesBalanceAdmin", "()"),
+        ("refundCyclesSaleAdmin", "(1 : nat64, 1 : nat)"),
     ],
 )
 def test__cycles_for_dapps_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
@@ -2965,3 +2966,8 @@ def test__getCyclesSalesAdmin(network: str) -> None:
 def test__retryCyclesSaleAdmin_unknown(network: str) -> None:
     """Retrying a sale that doesn't exist is refused."""
     assert call("retryCyclesSaleAdmin", "(123_456_789 : nat64)", network) == "(variant { Err = variant { InvalidId } })"
+
+
+def test__refundCyclesSaleAdmin_unknown(network: str) -> None:
+    """Refunding a sale that doesn't exist is refused."""
+    assert call("refundCyclesSaleAdmin", "(123_456_789 : nat64, 1 : nat)", network) == "(variant { Err = variant { InvalidId } })"

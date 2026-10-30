@@ -490,6 +490,7 @@ Admin endpoints (controller only):
 | `refreshIcpXdrRateAdmin`         | Fetch the ICP/XDR rate from the CMC (also done by every `buyCycles`)                           |              |
 | `getCyclesSalesAdmin`            | List the sales that are not fully settled                                                      |              |
 | `retryCyclesSaleAdmin`           | Finish an unsettled sale: CMC step, delivery, treasury, team                                   |              |
+| `refundCyclesSaleAdmin`          | Refund an undelivered sale to the buyer's default account and close it                         |              |
 | `getCyclesSalesBalanceAdmin`     | ICP balance of the cycles-sales subaccount                                                     |              |
 
 The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. `buyCycles` refuses a mAIner as recipient, also as the owner of a cycles ledger account: mAIners are topped up with `topUpCyclesForAnyMainerAgent`.
