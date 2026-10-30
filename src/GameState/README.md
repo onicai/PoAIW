@@ -458,3 +458,113 @@ dfx --identity anonymous canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesF
 dfx identity remove topup-tester
 ```
 
+
+---
+
+## Cycles for dApps
+
+Any dApp can buy cycles from GameState with `buyCycles`, for a canister (`#Canister`) or for an account on the cycles ledger (`#Account`). The caller first runs `icrc2_approve` on the ICP ledger for the amount plus the 0.0001 ICP fee, then makes one call. Every check runs before the ICP is pulled, so a refused call costs nothing. The checks run again after the recipient probe.
+
+The flow is separate from the mAIner payment paths:
+
+1. GameState pulls the ICP with `icrc2_transfer_from` into its cycles-sales subaccount (`[0xAE] ++ 31 zero bytes`, memo `[0xAE] ++ recipient owner bytes`). The mAIner endpoints only accept payments to GameState's default account, so they can never claim this block.
+2. GameState keeps `protocolOperationFeesCut` for the treasury. The rest, minus the ledger fees of the subaccount's own transfers (0.0001 ICP each, two of them when there is a cut), pays for the cycles at the CMC rate.
+3. **GameState has enough cycles** (balance >= `PROTOCOL_CYCLES_BALANCE_BUFFER` + the cycles owed): it delivers from its own balance. Only after that succeeds, the cut goes to the treasury and the rest to the team.
+4. **GameState is low on cycles**: the rest goes to the CMC (minted to GameState), then GameState delivers those cycles and the cut goes to the treasury.
+
+Every transfer out of the subaccount goes straight to the CMC, the treasury or the team. Nothing passes through GameState's default account. Cycles sold this way get no bonus.
+
+A sale that isn't fully settled (CMC step, delivery, treasury or team payment failed, or a `DISBURSE_FUNDS_TO_*` flag is off) is kept with its `lastError`. `retryCyclesSaleAdmin` finishes what is open, in that order; the CMC never mints twice for one block. A retry never delivers GameState's own cycles below the buffer; such a sale waits, or is closed. The treasury and team payments are independent. A settled sale is removed. A sale that can't be delivered (e.g. the recipient was deleted after the probe) is closed with `closeCyclesSaleAdmin`, as long as none of its ICP has left the subaccount, or the CMC sent it back: its ICP minus the ledger fees goes to the team wallet, and the sale moves to `getClosedCyclesSalesAdmin`, with the team wallet's ledger block. Every team transfer of a sale, a payout or a close, has the payment block as memo. The team refunds the payer by hand from that record (`caller`, `fromSubaccount`, `amountE8s`). Closing doesn't depend on `DISBURSE_FUNDS_TO_TEAM`. A `#Cmc` sale whose cycles were minted but can't be delivered can't be closed: its ICP is converted.
+
+Admin endpoints (controller only):
+
+| Endpoint                         | Effect                                                                                         | Default      |
+|----------------------------------|------------------------------------------------------------------------------------------------|--------------|
+| `togglePauseCyclesTopupAdmin`    | Pause switch, on top of `PAUSE_PROTOCOL`; controllers can still buy                            | paused       |
+| `setCyclesRecipientAccessAdmin`  | `#Whitelist`: only enabled registry entries. `#Open`: any recipient, except disabled entries   | `#Whitelist` |
+| `addCyclesRecipientAdmin`        | Add a recipient (enabled), or rename one (keeps its enabled state); refuses a mAIner           |              |
+| `setCyclesRecipientEnabledAdmin` | Enable or disable a recipient; a disabled canister also blocks the accounts it owns            |              |
+| `removeCyclesRecipientAdmin`     | Remove a recipient                                                                             |              |
+| `getCyclesRecipientsAdmin`       | List the registry                                                                              |              |
+| `setCyclesTopupLimitsAdmin`      | Amount per `buyCycles`, `0.01 ICP <= minE8s <= maxE8s <= 100 ICP`                              | 0.1 - 10 ICP |
+| `refreshIcpXdrRateAdmin`         | Fetch the ICP/XDR rate from the CMC (also done by every `buyCycles`)                           |              |
+| `getCyclesSalesAdmin`            | List the sales that are not fully settled                                                      |              |
+| `retryCyclesSaleAdmin`           | Finish an unsettled sale: CMC step, delivery, treasury, team                                   |              |
+| `closeCyclesSaleAdmin`           | Close an undelivered sale: its ICP minus ledger fees to the team wallet, for a manual refund   |              |
+| `getClosedCyclesSalesAdmin`      | List the closed sales, with the team block of their ICP, for a manual refund                   |              |
+| `getCyclesSalesBalanceAdmin`     | ICP balance of the cycles-sales subaccount                                                     |              |
+
+The effective maximum is also capped so the protocol fee stays within the treasury's 10 ICP disbursement cap. `buyCycles` refuses a mAIner as recipient, also as the owner of a cycles ledger account: mAIners are topped up with `topUpCyclesForAnyMainerAgent`.
+
+Public queries: `quoteCycles(amountE8s)` (estimated cycles, fee, limits, access, paused; `#Err` until there is a rate) and `getCyclesTopupStats()` (delivered sales only).
+
+### Scenario 8 — Whitelisted canister, GameState's own cycles
+
+```bash
+RECIPIENT="<a canister you control>"
+GS_PRINCIPAL="$SUBNET_0_1_GAMESTATE"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" addCyclesRecipientAdmin "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; name = \"test\" })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" refreshIcpXdrRateAdmin
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" quoteCycles "(10_000_000 : nat)"
+dfx canister --ic call ryjl3-tyaaa-aaaaa-aaaba-cai icrc2_approve "(record { spender = record { owner = principal \"$GS_PRINCIPAL\" }; amount = 10_010_000 : nat })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+# expect: Ok with cyclesAdded close to the quote; the recipient's balance went up by cyclesAdded
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" getCyclesSalesAdmin
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" getCyclesSalesBalanceAdmin
+# expect: no open sales and a subaccount balance of 0 (with both DISBURSE_FUNDS_TO_* flags on)
+```
+
+### Scenario 9 — GameState low on cycles: converted at the CMC
+
+```bash
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" getProtocolCyclesBalanceBuffer
+# raise the buffer above GameState's balance, run scenario 8 again, then restore the buffer
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" setProtocolCyclesBalanceBuffer "(<above the balance, in T cycles> : nat)"
+# expect: Ok; GameState's own cycles balance didn't drop by cyclesAdded
+```
+
+### Scenario 10 — Cycles ledger account
+
+```bash
+OWNER="$(dfx identity get-principal)"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" addCyclesRecipientAdmin "(record { recipient = variant { Account = record { owner = principal \"$OWNER\"; subaccount = null } }; name = \"test\" })"
+dfx canister --ic call ryjl3-tyaaa-aaaaa-aaaba-cai icrc2_approve "(record { spender = record { owner = principal \"$GS_PRINCIPAL\" }; amount = 10_010_000 : nat })"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Account = record { owner = principal \"$OWNER\"; subaccount = null } }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+dfx cycles --ic balance
+# expect: Ok, and the cycles ledger balance went up by cyclesAdded minus the cycles ledger's 100M cycles deposit fee
+```
+
+### Scenario 11 — Refused before any payment is taken
+
+```bash
+# Not whitelisted
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"<another canister>\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+# expect: Err(Other("Cycles recipient c:<another canister> is not whitelisted"))
+
+# A canister id that doesn't exist (after setCyclesRecipientAccessAdmin(variant { Open }))
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"<unused canister id>\" }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
+# expect: Err(Other("Canister <id> can't receive cycles: ...")), and no ICP was pulled
+
+# Amount out of range
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Canister = principal \"$RECIPIENT\" }; amountE8s = 1 : nat; fromSubaccount = null })"
+# expect: Err(Other("The amount must be between ..."))
+```
+
+### Scenario 12 — A `buyCycles` payment can't be claimed by a mAIner top-up
+
+```bash
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" topUpCyclesForAnyMainerAgent "(record { mainerAgentAddress = \"<a mAIner>\"; paymentTransactionBlockId = <block from scenario 8> : nat64 })"
+# expect: Err(Other("Transaction didn't go to Protocol's address"))
+```
+
+### Scenario 13 — Team payout held back, then retried
+
+```bash
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" toggleDisburseFundsToTeamFlagAdmin
+# run scenario 8: Ok, cycles delivered
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" getCyclesSalesAdmin
+# expect: one sale with teamPaid = false and lastError = "Disbursing to the team is off"
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" toggleDisburseFundsToTeamFlagAdmin
+dfx canister --ic call "$SUBNET_0_1_GAMESTATE" retryCyclesSaleAdmin "(<block> : nat64)"
+# expect: Ok with teamPaid = true; getCyclesSalesAdmin is empty again, and the team got the ICP once
+```
