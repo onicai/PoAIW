@@ -530,7 +530,7 @@ dfx canister --ic call "$SUBNET_0_1_GAMESTATE" addCyclesRecipientAdmin "(record 
 dfx canister --ic call ryjl3-tyaaa-aaaaa-aaaba-cai icrc2_approve "(record { spender = record { owner = principal \"$GS_PRINCIPAL\" }; amount = 10_010_000 : nat })"
 dfx canister --ic call "$SUBNET_0_1_GAMESTATE" buyCycles "(record { recipient = variant { Account = record { owner = principal \"$OWNER\"; subaccount = null } }; amountE8s = 10_000_000 : nat; fromSubaccount = null })"
 dfx cycles --ic balance
-# expect: Ok, and the cycles ledger balance went up by cyclesAdded
+# expect: Ok, and the cycles ledger balance went up by cyclesAdded minus the cycles ledger's 100M cycles deposit fee
 ```
 
 ### Scenario 11 — Refused before any payment is taken
