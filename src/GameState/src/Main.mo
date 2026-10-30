@@ -10022,7 +10022,8 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Bounded, so a Treasury that never answers can't keep GameState from stopping
+    // A self-call that GameState answers promptly; the Treasury call inside is bounded, so a Treasury
+    // that never answers can't keep GameState from stopping for more than its timeout
     private func notifyTreasuryOfCyclesSale(blockIndex : Nat64, amountE8s : Nat) : async () {
         let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
         try {
@@ -10209,6 +10210,13 @@ persistent actor class GameStateCanister() = this {
             };
             removeCyclesSale(paymentTransactionBlockId);
             return #Ok(sale);
+        } catch (e) {
+            let error = "Processing the cycles sale failed: " # Error.message(e);
+            switch (getCyclesSale(paymentTransactionBlockId)) {
+                case (?open) { putCyclesSale({ open with lastError = ?error }) };
+                case (null) {};
+            };
+            return #Err(#Other(error));
         } finally {
             switch (getCyclesSale(paymentTransactionBlockId)) {
                 case (?open) { putCyclesSale({ open with inFlight = false }) };
@@ -10388,22 +10396,20 @@ persistent actor class GameStateCanister() = this {
         try {
             switch (await* transferToTeamFromCyclesSales(sweepE8s, paymentTransactionBlockId)) {
                 case (#Err(error)) {
-                    let previous = switch (sale.lastError) {
-                        case (?text) { if (Text.startsWith(text, #text "Closing failed: ")) { "" } else { " (was: " # text # ")" } };
-                        case (null) { "" };
-                    };
-                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error # previous) });
+                    D.print("GameState: closeCyclesSaleAdmin - closing cycles sale " # Nat64.toText(paymentTransactionBlockId) # " failed: " # error);
                     return #Err(#Other("Closing failed: " # error));
                 };
                 case (#Ok(teamBlockIndex)) {
                     let now = Nat64.fromNat(Int.abs(Time.now()));
-                    let closed : Types.ClosedCyclesSale = { sale = { sale with inFlight = false; lastError = null; updatedAt = now }; sweptE8s = sweepE8s; teamBlockIndex; closedAt = now };
+                    let closed : Types.ClosedCyclesSale = { sale = { sale with inFlight = false; updatedAt = now }; sweptE8s = sweepE8s; teamBlockIndex; closedAt = now };
                     closedCyclesSales := Trie.put(closedCyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal, closed).0;
                     removeCyclesSale(paymentTransactionBlockId);
                     D.print("GameState: closeCyclesSaleAdmin - closed cycles sale " # Nat64.toText(paymentTransactionBlockId) # ", " # Nat.toText(sweepE8s) # " e8s to the team in block " # Nat64.toText(teamBlockIndex));
                     return #Ok(closed);
                 };
             };
+        } catch (e) {
+            return #Err(#Other("Closing failed: " # Error.message(e)));
         } finally {
             switch (getCyclesSale(paymentTransactionBlockId)) {
                 case (?open) { putCyclesSale({ open with inFlight = false }) };
