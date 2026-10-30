@@ -642,7 +642,7 @@ module Types {
     public type CyclesSale = {
         paymentTransactionBlockId : Nat64;
         caller : Principal;
-        fromSubaccount : ?Blob; // the buyer's account that paid, for a refund
+        fromSubaccount : ?Blob; // the buyer's account that paid, for a manual refund
         recipient : CyclesRecipient;
         amountE8s : Nat;
         cutE8s : Nat; // for the treasury

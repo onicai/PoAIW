@@ -10033,7 +10033,7 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(blockIndex)) {
                 let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
                 try {
-                    ignore await Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
+                    ignore await (with timeout = 60) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
                 } catch (e) {
                     D.print("GameState: payTreasuryFromCyclesSales - Failed to notify treasury canister: " # Error.message(e));
                 };
@@ -10089,7 +10089,7 @@ persistent actor class GameStateCanister() = this {
         sale := { sale with inFlight = true; lastError = null };
         putCyclesSale(sale);
         try {
-            // Never below the buffer. The ICP stays in the subaccount: retry later, or refund.
+            // Never below the buffer. The ICP stays in the subaccount: retry later, or close the sale.
             if (not sale.delivered and sale.source == #OwnCycles and Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + sale.cyclesOwed) {
                 sale := { sale with lastError = ?"GameState's cycles balance is too low to deliver from its own balance" };
                 putCyclesSale(sale);
@@ -10110,7 +10110,7 @@ persistent actor class GameStateCanister() = this {
                 };
             };
             if (sale.cmcRefunded) {
-                sale := { sale with lastError = ?"The CMC refunded the top-up: close the sale with refundCyclesSaleAdmin" };
+                sale := { sale with lastError = ?"The CMC refunded the top-up: close the sale with closeCyclesSaleAdmin" };
                 putCyclesSale(sale);
                 return #Ok(sale);
             };
@@ -10127,7 +10127,7 @@ persistent actor class GameStateCanister() = this {
                                 case (#Err(#Refunded(_))) {
                                     sale := { sale with cmcRefunded = true };
                                     putCyclesSale(sale);
-                                    ?"The CMC refunded the top-up: close the sale with refundCyclesSaleAdmin";
+                                    ?"The CMC refunded the top-up: close the sale with closeCyclesSaleAdmin";
                                 };
                                 case (#Err(error)) { ?("CMC notify_top_up failed: " # debug_show(error)) };
                             };
@@ -10335,10 +10335,11 @@ persistent actor class GameStateCanister() = this {
     };
 
     // The way out for a sale that can't be delivered, e.g. a recipient deleted after the probe:
-    // returns the payment minus the ledger fee to the account that paid, and closes the sale.
+    // sends the sale's ICP minus the ledger fees to the team wallet and closes the sale. The team
+    // refunds the payer by hand, from the returned record (caller, fromSubaccount, amountE8s).
     // Only while the sale's ICP is in the cycles-sales subaccount: before any transfer out, or
     // after the CMC refunded it (then minus the fees of the CMC transfer and of its refund too).
-    public shared (msg) func refundCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.AuthRecordResult {
+    public shared (msg) func closeCyclesSaleAdmin(paymentTransactionBlockId : Nat64) : async Types.Result<Types.CyclesSale, Types.ApiError> {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
@@ -10351,20 +10352,21 @@ persistent actor class GameStateCanister() = this {
         };
         let disbursed = (sale.cutE8s > 0 and sale.treasuryPaid) or (sale.source == #OwnCycles and sale.teamPaid);
         if (sale.inFlight or sale.delivered or (sale.cmcBlock != null and not sale.cmcRefunded) or disbursed) {
-            return #Err(#Other("Cycles sale " # Nat64.toText(paymentTransactionBlockId) # " is being processed, or part of its ICP has left the cycles-sales subaccount"));
+            return #Err(#Other("Cycles sale " # Nat64.toText(paymentTransactionBlockId) # " can't be closed: it is being processed, it was delivered, or part of its ICP has left the cycles-sales subaccount"));
         };
         let feesE8s = if (sale.cmcRefunded) { 3 * ICP_LEDGER_FEE_E8S } else { ICP_LEDGER_FEE_E8S };
-        let refundE8s : Nat = sale.amountE8s - Nat.min(sale.amountE8s, feesE8s);
+        let sweepE8s : Nat = sale.amountE8s - Nat.min(sale.amountE8s, feesE8s);
         putCyclesSale({ sale with inFlight = true });
         try {
-            switch (await* transferFromCyclesSales({ owner = sale.caller; subaccount = sale.fromSubaccount }, refundE8s, null)) {
-                case (#Err(error)) {
-                    putCyclesSale({ sale with lastError = ?("Refund failed: " # error) });
-                    return #Err(#Other("Refund failed: " # error));
+            switch (await* payTeamFromCyclesSales(sweepE8s)) {
+                case (?error) {
+                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error) });
+                    return #Err(#Other("Closing failed: " # error));
                 };
-                case (#Ok(blockIndex)) {
+                case (null) {
                     removeCyclesSale(paymentTransactionBlockId);
-                    return #Ok({ auth = "You refunded " # Nat.toText(refundE8s) # " e8s for cycles sale " # Nat64.toText(paymentTransactionBlockId) # " in block " # Nat64.toText(blockIndex) });
+                    D.print("GameState: closeCyclesSaleAdmin - sent " # Nat.toText(sweepE8s) # " e8s to the team for " # debug_show (sale));
+                    return #Ok({ sale with inFlight = false; updatedAt = Nat64.fromNat(Int.abs(Time.now())) });
                 };
             };
         } finally {
