@@ -10307,7 +10307,17 @@ persistent actor class GameStateCanister() = this {
                 };
                 return notDelivered(switch (sale.lastError) { case (?text) { text }; case (null) { "" } });
             };
-            case (#Err(error)) { return notDelivered(debug_show (error)); };
+            case (#Err(error)) {
+                switch (getCyclesSale(paymentTransactionBlockId)) {
+                    case (?stored) {
+                        if (stored.delivered) {
+                            return #Ok({ cyclesAdded = stored.cyclesOwed; paymentTransactionBlockId });
+                        };
+                    };
+                    case (null) {};
+                };
+                return notDelivered(switch (error) { case (#Other(text)) { text }; case (_) { debug_show (error) } });
+            };
         };
     };
 
