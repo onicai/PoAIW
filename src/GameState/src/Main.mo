@@ -10034,7 +10034,7 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(blockIndex)) {
                 let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
                 try {
-                    ignore await (with timeout = 60) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
+                    ignore await (with timeout = 300) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
                 } catch (e) {
                     D.print("GameState: payTreasuryFromCyclesSales - Failed to notify treasury canister: " # Error.message(e));
                 };
@@ -10043,11 +10043,11 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func payTeamFromCyclesSales(amountE8s : Nat) : async* ?Text {
+    private func payTeamFromCyclesSales(amountE8s : Nat, paymentTransactionBlockId : Nat64) : async* ?Text {
         if (not DISBURSE_FUNDS_TO_TEAM) {
             return ?"Disbursing to the team is off";
         };
-        switch (await* transferToTeamFromCyclesSales(amountE8s, 42)) {
+        switch (await* transferToTeamFromCyclesSales(amountE8s, paymentTransactionBlockId)) {
             case (#Ok(_)) { null };
             case (#Err(error)) { ?error };
         };
@@ -10184,7 +10184,7 @@ persistent actor class GameStateCanister() = this {
                 };
             };
             if (not sale.teamPaid) {
-                switch (await* payTeamFromCyclesSales(sale.restE8s)) {
+                switch (await* payTeamFromCyclesSales(sale.restE8s, sale.paymentTransactionBlockId)) {
                     case (?error) { disburseErrors := Array.append(disburseErrors, [error]) };
                     case (null) {
                         sale := { sale with teamPaid = true };
@@ -10378,8 +10378,6 @@ persistent actor class GameStateCanister() = this {
         try {
             switch (await* transferToTeamFromCyclesSales(sweepE8s, paymentTransactionBlockId)) {
                 case (#Err(error)) {
-                    let previous = switch (sale.lastError) { case (?text) { " (was: " # text # ")" }; case (null) { "" } };
-                    putCyclesSale({ sale with lastError = ?("Closing failed: " # error # previous) });
                     return #Err(#Other("Closing failed: " # error));
                 };
                 case (#Ok(teamBlockIndex)) {
@@ -10387,6 +10385,7 @@ persistent actor class GameStateCanister() = this {
                     let closed : Types.ClosedCyclesSale = { sale = { sale with inFlight = false; updatedAt = now }; sweptE8s = sweepE8s; teamBlockIndex; closedAt = now };
                     closedCyclesSales := Trie.put(closedCyclesSales, cyclesTrieKey(Nat64.toText(paymentTransactionBlockId)), Text.equal, closed).0;
                     removeCyclesSale(paymentTransactionBlockId);
+                    D.print("GameState: closeCyclesSaleAdmin - " # debug_show (closed));
                     return #Ok(closed);
                 };
             };
