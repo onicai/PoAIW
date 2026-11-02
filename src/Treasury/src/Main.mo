@@ -53,6 +53,13 @@ persistent actor class TreasuryCanister() = this {
 
     transient let LIQUIDITY_POOL_ACTOR : LiquidityPool.LIQUIDITY_POOL = Types.FunnaiIcpLiquidityPool_Actor;
 
+    transient let MIN_TICK : Int = -887_272;
+    transient let MAX_TICK : Int = 887_272;
+    // Fixed tick spacing for the 0.3% fee tier
+    transient let TICK_SPACING : Int = 60;
+    transient let FULL_RANGE_TICK_LOWER : Int = MIN_TICK - (MIN_TICK % TICK_SPACING);
+    transient let FULL_RANGE_TICK_UPPER : Int = MAX_TICK - (MAX_TICK % TICK_SPACING);
+
     transient let thisAccount : TokenLedger.Account = {
         owner : Principal = Principal.fromActor(this);
         subaccount : ?Blob = null;
@@ -98,6 +105,9 @@ persistent actor class TreasuryCanister() = this {
         };
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
+        };
+        if (liquidityAdminInFlight) {
+            return #Err(#Other("A liquidity admin call is in progress"));
         };
         CONVERT_ICP_TO_FUNNAI := not CONVERT_ICP_TO_FUNNAI;
         let authRecord = {
@@ -959,20 +969,16 @@ persistent actor class TreasuryCanister() = this {
                                                             case (#ok(depositToken1BlockIndex)) {
                                                                 D.print("Treasury: mintLiquidityPosition depositToken1BlockIndex " # debug_show (depositToken1BlockIndex));
                                                                 // Calculate ticks (for liquidity range) given current tick from metadata
-                                                                let MIN_TICK : Int = -887_272;
-                                                                let MAX_TICK : Int =  887_272;
-                                                                // Fixed tick spacing for 0.3% fee tier
-                                                                let tickSpacing : Int = 60;
                                                                 /// Compute a ~50% price range around current tick
                                                                 func computeRange(currentTick : Int) : (Int, Int) {
                                                                     // align current tick to spacing
-                                                                    let alignedTick = currentTick - (currentTick % tickSpacing);
+                                                                    let alignedTick = currentTick - (currentTick % TICK_SPACING);
                                                                     // 50% price up/down roughly corresponds to about ±4000 ticks
                                                                     let lower = alignedTick - 4000;
                                                                     let upper = alignedTick + 4000;
                                                                     // clamp to valid range and align to spacing
-                                                                    let tickLower = Int.max(MIN_TICK, lower - (lower % tickSpacing));
-                                                                    let tickUpper = Int.min(MAX_TICK, upper - (upper % tickSpacing));
+                                                                    let tickLower = Int.max(FULL_RANGE_TICK_LOWER, lower - (lower % TICK_SPACING));
+                                                                    let tickUpper = Int.min(FULL_RANGE_TICK_UPPER, upper - (upper % TICK_SPACING));
                                                                     (tickLower, tickUpper)
                                                                 };
                                                                 D.print("Treasury: mintLiquidityPosition metadataLiquidityPool.tick " # debug_show (metadataLiquidityPool.tick));
@@ -1043,32 +1049,36 @@ persistent actor class TreasuryCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-
-        let newPosition : Nat = await mintLiquidityPosition(1000000000); 
-        D.print("Treasury: createLiquidityPositionAdmin newPosition " # debug_show (newPosition));
-        let userLPResult : LiquidityPool.Result_14 = await LIQUIDITY_POOL_ACTOR.getUserPosition(newPosition);
-        D.print("Treasury: createLiquidityPositionAdmin userLPResult " # debug_show (userLPResult));
-        switch (userLPResult) {
-            case (#err(err)) {
-                D.print("Treasury: createLiquidityPositionAdmin userLPResult Err: " # debug_show (err));
-                return #Err(#Other("Get new LP error: " # debug_show (err)));
+        if (liquidityAdminInFlight) {
+            return #Err(#Other("A liquidity admin call is in progress"));
+        };
+        liquidityAdminInFlight := true;
+        try {
+            let newPosition : Nat = await mintLiquidityPosition(1000000000);
+            D.print("Treasury: createLiquidityPositionAdmin newPosition " # debug_show (newPosition));
+            // mintLiquidityPosition returns 0 when it failed; pool position 0 is someone else's
+            if (newPosition == 0) {
+                return #Err(#Other("Minting the liquidity position failed, see the canister logs"));
             };
-            case (#ok(userPositionInfo)) {
-                D.print("Treasury: createLiquidityPositionAdmin userPositionInfo: " # debug_show (userPositionInfo));
-                let userPositionInfoWithId : LiquidityPool.UserPositionInfoWithId = {
-                    id : Nat = newPosition;
-                    tickUpper : Int = userPositionInfo.tickUpper;
-                    tokensOwed0 : Nat = userPositionInfo.tokensOwed0;
-                    tokensOwed1 : Nat = userPositionInfo.tokensOwed1;
-                    feeGrowthInside1LastX128 : Nat = userPositionInfo.feeGrowthInside1LastX128;
-                    liquidity : Nat = userPositionInfo.liquidity;
-                    feeGrowthInside0LastX128 : Nat = userPositionInfo.feeGrowthInside0LastX128;
-                    tickLower : Int = userPositionInfo.tickLower;
+            let userLPResult : LiquidityPool.Result_14 = await LIQUIDITY_POOL_ACTOR.getUserPosition(newPosition);
+            D.print("Treasury: createLiquidityPositionAdmin userLPResult " # debug_show (userLPResult));
+            switch (userLPResult) {
+                case (#err(err)) {
+                    D.print("Treasury: createLiquidityPositionAdmin userLPResult Err: " # debug_show (err));
+                    return #Err(#Other("Get new LP error: " # debug_show (err)));
                 };
-                D.print("Treasury: createLiquidityPositionAdmin userPositionInfoWithId: " # debug_show (userPositionInfoWithId));
-                liquidityPositionsStorage := List.push<LiquidityPool.UserPositionInfoWithId>(userPositionInfoWithId, liquidityPositionsStorage);
-                return #Ok(userPositionInfoWithId);
+                case (#ok(userPositionInfo)) {
+                    D.print("Treasury: createLiquidityPositionAdmin userPositionInfo: " # debug_show (userPositionInfo));
+                    let userPositionInfoWithId : LiquidityPool.UserPositionInfoWithId = { userPositionInfo with id = newPosition };
+                    D.print("Treasury: createLiquidityPositionAdmin userPositionInfoWithId: " # debug_show (userPositionInfoWithId));
+                    liquidityPositionsStorage := List.push<LiquidityPool.UserPositionInfoWithId>(userPositionInfoWithId, liquidityPositionsStorage);
+                    return #Ok(userPositionInfoWithId);
+                };
             };
+        } catch (e) {
+            return #Err(#Other("createLiquidityPositionAdmin: " # Error.message(e)));
+        } finally {
+            liquidityAdminInFlight := false;
         };
     };
 
@@ -1248,6 +1258,287 @@ persistent actor class TreasuryCanister() = this {
         } else {
             D.print("Treasury: addLiquidity MATCH_LIQUIDITY_ADDITION_ICP is false");
             return (0, 0);
+        };
+    };
+
+    // Admin functions to move the Treasury's liquidity into one full-range position
+    transient var liquidityAdminInFlight : Bool = false;
+
+    private func startLiquidityAdminCall(caller : Principal) : ?Types.ApiError {
+        if (Principal.isAnonymous(caller) or not Principal.isController(caller)) {
+            return ?#Unauthorized;
+        };
+        // A disbursement with this flag on swaps and adds liquidity through the same pool balance and positions
+        if (CONVERT_ICP_TO_FUNNAI) {
+            return ?#Other("Turn off CONVERT_ICP_TO_FUNNAI first (toggleConvertIcpToFunnaiFlagAdmin)");
+        };
+        if (liquidityAdminInFlight) {
+            return ?#Other("Another liquidity admin call is in progress");
+        };
+        liquidityAdminInFlight := true;
+        return null;
+    };
+
+    private func isFullRange(position : LiquidityPool.UserPositionInfoWithId) : Bool {
+        position.tickLower == FULL_RANGE_TICK_LOWER and position.tickUpper == FULL_RANGE_TICK_UPPER;
+    };
+
+    private func markStoredPositionEmpty(positionId : Nat) {
+        liquidityPositionsStorage := List.map<LiquidityPool.UserPositionInfoWithId, LiquidityPool.UserPositionInfoWithId>(
+            liquidityPositionsStorage,
+            func(p) { if (p.id == positionId) { { p with liquidity = 0; tokensOwed0 = 0; tokensOwed1 = 0 } } else { p } },
+        );
+    };
+
+    // addLiquidity adds to the head of liquidityPositionsStorage
+    private func setLiquidityPositionsStorageHead(position : LiquidityPool.UserPositionInfoWithId) {
+        let otherPositions = List.filter<LiquidityPool.UserPositionInfoWithId>(liquidityPositionsStorage, func(p) { p.id != position.id });
+        liquidityPositionsStorage := List.push<LiquidityPool.UserPositionInfoWithId>(position, otherPositions);
+    };
+
+    // Collects the fees and removes all liquidity of one position (?id) or of every position except the full-range one (null)
+    public shared (msg) func closeLiquidityPositionsAdmin(positionId : ?Nat) : async Types.LiquidityPositionsCloseResult {
+        switch (startLiquidityAdminCall(msg.caller)) {
+            case (?err) { return #Err(err) };
+            case (null) {};
+        };
+        try {
+            let positions : [LiquidityPool.UserPositionInfoWithId] = switch (await LIQUIDITY_POOL_ACTOR.getUserPositionsByPrincipal(Principal.fromActor(this))) {
+                case (#err(err)) {
+                    return #Err(#Other("getUserPositionsByPrincipal: " # debug_show (err)));
+                };
+                case (#ok(positions)) { positions };
+            };
+            let selected : [LiquidityPool.UserPositionInfoWithId] = switch (positionId) {
+                case (null) {
+                    Array.filter<LiquidityPool.UserPositionInfoWithId>(positions, func(p) { not isFullRange(p) and (p.liquidity > 0 or p.tokensOwed0 > 0 or p.tokensOwed1 > 0) });
+                };
+                case (?id) {
+                    switch (Array.find<LiquidityPool.UserPositionInfoWithId>(positions, func(p) { p.id == id })) {
+                        case (null) { return #Err(#InvalidId) };
+                        case (?position) {
+                            if (isFullRange(position)) {
+                                return #Err(#Other("Position " # Nat.toText(id) # " is the full-range position"));
+                            };
+                            [position];
+                        };
+                    };
+                };
+            };
+
+            let records = Buffer.Buffer<Types.LiquidityPositionCloseRecord>(selected.size());
+            for (position in selected.vals()) {
+                let claimResult : LiquidityPool.Result_30 = try {
+                    await LIQUIDITY_POOL_ACTOR.claim({ positionId = position.id });
+                } catch (e) {
+                    #err(#InternalError(Error.message(e)));
+                };
+                let decreaseResult : ?LiquidityPool.Result_30 = if (position.liquidity == 0) { null } else {
+                    try {
+                        ?(await LIQUIDITY_POOL_ACTOR.decreaseLiquidity({ positionId = position.id; liquidity = Nat.toText(position.liquidity) }));
+                    } catch (e) {
+                        ?#err(#InternalError(Error.message(e)));
+                    };
+                };
+                let record : Types.LiquidityPositionCloseRecord = {
+                    positionId = position.id;
+                    claimResult;
+                    decreaseResult;
+                };
+                D.print("Treasury: closeLiquidityPositionsAdmin " # debug_show (record));
+                records.add(record);
+                switch (decreaseResult) {
+                    case (?#ok(_)) { markStoredPositionEmpty(position.id) };
+                    case (_) {};
+                };
+            };
+            return #Ok(Buffer.toArray(records));
+        } catch (e) {
+            return #Err(#Other("closeLiquidityPositionsAdmin: " # Error.message(e)));
+        } finally {
+            liquidityAdminInFlight := false;
+        };
+    };
+
+    // Moves tokens from the Treasury's ledger account into its unused balance on the pool
+    public shared (msg) func depositToPoolAdmin(tokenIsIcp : Bool, amount : Nat) : async Types.NatResult {
+        switch (startLiquidityAdminCall(msg.caller)) {
+            case (?err) { return #Err(err) };
+            case (null) {};
+        };
+        try {
+            // The pool rejects a fee that differs from its cached ledger fee
+            let fees = await LIQUIDITY_POOL_ACTOR.getCachedTokenFee();
+            let (ledger, token, fee) : (TokenLedger.TOKEN_LEDGER, Text, Nat) = if (tokenIsIcp) {
+                (ICP_LEDGER_ACTOR, Principal.toText(Principal.fromActor(ICP_LEDGER_ACTOR)), fees.token0Fee);
+            } else {
+                (TokenLedger_Actor, TOKEN_LEDGER_CANISTER_ID, fees.token1Fee);
+            };
+            let approveArgs : TokenLedger.ApproveArgs = {
+                fee : ?Nat = null;
+                memo : ?Blob = null;
+                from_subaccount : ?Blob = null;
+                created_at_time : ?Nat64 = null;
+                amount : Nat = amount + fee;
+                expected_allowance : ?Nat = null;
+                expires_at : ?Nat64 = null;
+                spender : TokenLedger.Account = liquidityPoolAccount;
+            };
+            switch (await ledger.icrc2_approve(approveArgs)) {
+                case (#Err(err)) {
+                    return #Err(#Other("icrc2_approve: " # debug_show (err)));
+                };
+                case (#Ok(_)) {};
+            };
+            let depositArgs : LiquidityPool.DepositArgs = { token; amount; fee };
+            switch (await LIQUIDITY_POOL_ACTOR.depositFrom(depositArgs)) {
+                case (#err(err)) {
+                    return #Err(#Other("depositFrom: " # debug_show (err)));
+                };
+                case (#ok(deposited)) {
+                    D.print("Treasury: depositToPoolAdmin " # debug_show (depositArgs) # " deposited " # debug_show (deposited));
+                    let spent : Nat = amount + 2 * fee; // approve + transfer_from fees
+                    if (tokenIsIcp) {
+                        icpBalance := if (icpBalance > spent) { icpBalance - spent } else { 0 };
+                    } else {
+                        funnaiBalance := if (funnaiBalance > spent) { funnaiBalance - spent } else { 0 };
+                    };
+                    return #Ok(deposited);
+                };
+            };
+        } catch (e) {
+            return #Err(#Other("depositToPoolAdmin: " # Error.message(e)));
+        } finally {
+            liquidityAdminInFlight := false;
+        };
+    };
+
+    // Adds the Treasury's whole unused pool balance to its full-range position, minting that position if it does not exist yet.
+    // The pool takes as much as the current price allows; the excess of one token stays unused.
+    public shared (msg) func addUnusedToFullRangePositionAdmin(expectedTick : Int, maxTickDeviation : Nat) : async Types.LiquidityPositionResult {
+        switch (startLiquidityAdminCall(msg.caller)) {
+            case (?err) { return #Err(err) };
+            case (null) {};
+        };
+        try {
+            let self : Principal = Principal.fromActor(this);
+            let unusedFuture = LIQUIDITY_POOL_ACTOR.getUserUnusedBalance(self);
+            let positionsFuture = LIQUIDITY_POOL_ACTOR.getUserPositionsByPrincipal(self);
+            let unused = switch (await unusedFuture) {
+                case (#err(err)) {
+                    return #Err(#Other("getUserUnusedBalance: " # debug_show (err)));
+                };
+                case (#ok(unused)) { unused };
+            };
+            let positions : [LiquidityPool.UserPositionInfoWithId] = switch (await positionsFuture) {
+                case (#err(err)) {
+                    return #Err(#Other("getUserPositionsByPrincipal: " # debug_show (err)));
+                };
+                case (#ok(positions)) { positions };
+            };
+            if (unused.balance0 == 0 or unused.balance1 == 0) {
+                switch (Array.find<LiquidityPool.UserPositionInfoWithId>(positions, isFullRange)) {
+                    case (null) {
+                        return #Err(#Other("Unused balance needs both tokens: " # debug_show (unused)));
+                    };
+                    case (?fullRange) {
+                        // Nothing to add: only make sure addLiquidity targets the full-range position
+                        setLiquidityPositionsStorageHead(fullRange);
+                        return #Ok(fullRange);
+                    };
+                };
+            };
+            let metadata : LiquidityPool.PoolMetadata = switch (await LIQUIDITY_POOL_ACTOR.metadata()) {
+                case (#err(err)) {
+                    return #Err(#Other("metadata: " # debug_show (err)));
+                };
+                case (#ok(metadata)) { metadata };
+            };
+            // Mint and increaseLiquidity take no minimum amounts, so refuse to add at a moved price
+            if (Int.abs(metadata.tick - expectedTick) > maxTickDeviation) {
+                return #Err(#Other("Pool tick " # Int.toText(metadata.tick) # " is more than " # Nat.toText(maxTickDeviation) # " away from the expected tick " # Int.toText(expectedTick)));
+            };
+            let fullRangePositionId : Nat = switch (Array.find<LiquidityPool.UserPositionInfoWithId>(positions, isFullRange)) {
+                case (null) {
+                    let mintArgs : LiquidityPool.MintArgs = {
+                        fee : Nat = metadata.fee;
+                        token0 : Text = metadata.token0.address;
+                        token1 : Text = metadata.token1.address;
+                        amount0Desired : Text = Nat.toText(unused.balance0);
+                        amount1Desired : Text = Nat.toText(unused.balance1);
+                        tickLower : Int = FULL_RANGE_TICK_LOWER;
+                        tickUpper : Int = FULL_RANGE_TICK_UPPER;
+                    };
+                    switch (await LIQUIDITY_POOL_ACTOR.mint(mintArgs)) {
+                        case (#err(err)) {
+                            return #Err(#Other("mint: " # debug_show (err)));
+                        };
+                        case (#ok(id)) { id };
+                    };
+                };
+                case (?fullRange) {
+                    let increaseArgs : LiquidityPool.IncreaseLiquidityArgs = {
+                        positionId : Nat = fullRange.id;
+                        amount0Desired : Text = Nat.toText(unused.balance0);
+                        amount1Desired : Text = Nat.toText(unused.balance1);
+                    };
+                    switch (await LIQUIDITY_POOL_ACTOR.increaseLiquidity(increaseArgs)) {
+                        case (#err(err)) {
+                            return #Err(#Other("increaseLiquidity: " # debug_show (err)));
+                        };
+                        case (#ok(_)) { fullRange.id };
+                    };
+                };
+            };
+            let position : LiquidityPool.UserPositionInfo = switch (await LIQUIDITY_POOL_ACTOR.getUserPosition(fullRangePositionId)) {
+                case (#err(err)) {
+                    return #Err(#Other("Liquidity was added to position " # Nat.toText(fullRangePositionId) # " but getUserPosition failed. Calling again records it, and also adds any unused balance of both tokens: " # debug_show (err)));
+                };
+                case (#ok(position)) { position };
+            };
+            let positionWithId : LiquidityPool.UserPositionInfoWithId = { position with id = fullRangePositionId };
+            D.print("Treasury: addUnusedToFullRangePositionAdmin " # debug_show (positionWithId));
+            setLiquidityPositionsStorageHead(positionWithId);
+            return #Ok(positionWithId);
+        } catch (e) {
+            return #Err(#Other("addUnusedToFullRangePositionAdmin: " # Error.message(e)));
+        } finally {
+            liquidityAdminInFlight := false;
+        };
+    };
+
+    // Moves tokens from the Treasury's unused balance on the pool back to its ledger account
+    public shared (msg) func withdrawFromPoolAdmin(tokenIsIcp : Bool, amount : Nat) : async Types.NatResult {
+        switch (startLiquidityAdminCall(msg.caller)) {
+            case (?err) { return #Err(err) };
+            case (null) {};
+        };
+        try {
+            // The pool rejects a fee that differs from its cached ledger fee
+            let fees = await LIQUIDITY_POOL_ACTOR.getCachedTokenFee();
+            let withdrawArgs : LiquidityPool.WithdrawArgs = if (tokenIsIcp) {
+                { token = Principal.toText(Principal.fromActor(ICP_LEDGER_ACTOR)); amount; fee = fees.token0Fee };
+            } else {
+                { token = TOKEN_LEDGER_CANISTER_ID; amount; fee = fees.token1Fee };
+            };
+            switch (await LIQUIDITY_POOL_ACTOR.withdraw(withdrawArgs)) {
+                case (#err(err)) {
+                    return #Err(#Other("withdraw: " # debug_show (err)));
+                };
+                case (#ok(withdrawn)) {
+                    D.print("Treasury: withdrawFromPoolAdmin " # debug_show (withdrawArgs) # " withdrawn " # debug_show (withdrawn));
+                    if (tokenIsIcp) {
+                        icpBalance += withdrawn;
+                    } else {
+                        funnaiBalance += withdrawn;
+                    };
+                    return #Ok(withdrawn);
+                };
+            };
+        } catch (e) {
+            return #Err(#Other("withdrawFromPoolAdmin: " # Error.message(e)));
+        } finally {
+            liquidityAdminInFlight := false;
         };
     };
 

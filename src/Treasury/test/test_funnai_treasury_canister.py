@@ -1179,3 +1179,74 @@ def test__sendFunnaiForPoolSetupAdmin(network: str, principal: str) -> None:
     # This test requires the token ledger canister and FUNNAI balance
     # Skipped in single_canister mode
     pass
+
+
+# ---------------------------------------------------------------------------
+# Full-range liquidity admin endpoints - the happy paths need the ICPSwap pool
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "canister_method, canister_argument",
+    [
+        ("closeLiquidityPositionsAdmin", "(opt 720)"),
+        ("closeLiquidityPositionsAdmin", "(null)"),
+        ("depositToPoolAdmin", "(true, 100_000 : nat)"),
+        ("depositToPoolAdmin", "(false, 100_000 : nat)"),
+        ("addUnusedToFullRangePositionAdmin", "(57_240 : int, 60 : nat)"),
+        ("withdrawFromPoolAdmin", "(false, 100_000 : nat)"),
+    ],
+)
+def test__liquidity_admin_anonymous(
+    network: str,
+    identity_anonymous: dict,
+    canister_method: str,
+    canister_argument: str,
+) -> None:
+    """Test the full-range liquidity admin endpoints return Unauthorized for anonymous users"""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method=canister_method,
+        canister_argument=canister_argument,
+        network=network,
+    )
+    expected_response = "(variant { Err = variant { Unauthorized } })"
+    assert response == expected_response
+
+
+def _set_convert_icp_to_funnai_flag(network: str, value: bool) -> bool:
+    """Set the CONVERT_ICP_TO_FUNNAI flag and return its previous value"""
+    response = call_canister_api(
+        dfx_json_path=DFX_JSON_PATH,
+        canister_name=CANISTER_NAME,
+        canister_method="getConvertIcpToFunnaiFlag",
+        canister_argument="()",
+        network=network,
+    )
+    assert "Ok" in response, response
+    previous = "true" in response
+    if previous != value:
+        response = call_canister_api(
+            dfx_json_path=DFX_JSON_PATH,
+            canister_name=CANISTER_NAME,
+            canister_method="toggleConvertIcpToFunnaiFlagAdmin",
+            canister_argument="()",
+            network=network,
+        )
+        assert "Ok" in response, response
+    return previous
+
+
+def test__liquidity_admin_refused_while_converting(network: str, principal: str) -> None:
+    """Test the full-range liquidity admin endpoints refuse to run while CONVERT_ICP_TO_FUNNAI is on"""
+    previous = _set_convert_icp_to_funnai_flag(network, True)
+    try:
+        response = call_canister_api(
+            dfx_json_path=DFX_JSON_PATH,
+            canister_name=CANISTER_NAME,
+            canister_method="addUnusedToFullRangePositionAdmin",
+            canister_argument="(57_240 : int, 60 : nat)",
+            network=network,
+        )
+    finally:
+        _set_convert_icp_to_funnai_flag(network, previous)
+    assert "Turn off CONVERT_ICP_TO_FUNNAI first" in response
