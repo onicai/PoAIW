@@ -1554,6 +1554,14 @@ module Types {
 
     public type LiquidityPositionResult = Result<LiquidityPool.UserPositionInfoWithId, ApiError>;
 
+    public type LiquidityPositionCloseRecord = {
+        positionId : Nat;
+        claimResult : LiquidityPool.Result_30;
+        decreaseResult : ?LiquidityPool.Result_30; // null when the position had no liquidity left
+    };
+
+    public type LiquidityPositionsCloseResult = Result<[LiquidityPositionCloseRecord], ApiError>;
+
     //-------------------------------------------------------------------------
 // Canister Actors
     public type GameStateCanister_Actor = actor {

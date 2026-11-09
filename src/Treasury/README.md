@@ -103,6 +103,22 @@ dfx canister call funnai_treasury_canister toggleSendOutFunnaiFlagAdmin --networ
 ## careful, this will actually send the FUNNAI tokens to ICPSwap
 dfx canister call funnai_treasury_canister sendFunnaiForPoolSetupAdmin --network $NETWORK
 
+# Move the Treasury's ICPSwap liquidity into one full-range position
+## Read-only: the pool's view of the Treasury (anonymous queries on the pool c5u7l-rqaaa-aaaar-qbqta-cai)
+dfx canister call --network ic --query --identity anonymous c5u7l-rqaaa-aaaar-qbqta-cai getUserPositionsByPrincipal '(principal "qbhxa-ziaaa-aaaaa-qbqza-cai")'
+dfx canister call --network ic --query --identity anonymous c5u7l-rqaaa-aaaar-qbqta-cai getUserUnusedBalance '(principal "qbhxa-ziaaa-aaaaa-qbqza-cai")'
+dfx canister call --network ic --query --identity anonymous c5u7l-rqaaa-aaaar-qbqta-cai metadata '()'
+dfx canister call --network ic --query --identity anonymous c5u7l-rqaaa-aaaar-qbqta-cai getCachedTokenFee '()'
+## These admin calls refuse to run while getConvertIcpToFunnaiFlag is true: toggle it off first, and back on when done
+## careful, these move tokens. Close one position (opt <id>) or all except the full-range one (null); proceeds stay unused on the pool
+dfx canister call funnai_treasury_canister closeLiquidityPositionsAdmin '(opt 720)' --network $NETWORK
+## Deposit tokens (e8s) from the Treasury's ledger account into the pool: (true = ICP | false = FUNNAI, amount); the account needs amount + 2 ledger fees
+dfx canister call funnai_treasury_canister depositToPoolAdmin '(true, 100_000_000 : nat)' --network $NETWORK
+## Add the whole unused balance to the full-range position (minted on first use); refused if the pool tick moved more than 60 from the given tick
+dfx canister call funnai_treasury_canister addUnusedToFullRangePositionAdmin '(57_240 : int, 60 : nat)' --network $NETWORK
+## Withdraw unused tokens (e8s) from the pool to the Treasury's ledger account: (true = ICP | false = FUNNAI, amount)
+dfx canister call funnai_treasury_canister withdrawFromPoolAdmin '(false, 100_000_000 : nat)' --network $NETWORK
+
 ## Might come in handy during local testing
 dfx ledger fabricate-cycles --canister funnai_treasury_canister
 ```
