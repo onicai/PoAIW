@@ -4,8 +4,9 @@
 # those are llama.cpp's model-CONVERSION deps (torch, numpy, transformers, ...),
 # which the canister never uses — it uploads pre-made gguf files. Since b10076
 # they pin `torch==2.11.0`, which has no x86_64-macOS wheel (Intel-Mac torch
-# stops at 2.2.2) and breaks CI. If you need to convert models, install that
-# file separately.
+# stops at 2.2.2) and breaks CI. To convert models, install them from the fork in
+# src/ of a repo clone, or, from the release zip (which has no src/), from a
+# llama.cpp checkout.
 
 -r scripts/requirements.txt
 # 6.0.0 is a breaking change: pytest is told which icp identity to run as, with
@@ -14,12 +15,15 @@
 # PINNED, not a range: icpp-pro decides the wasm bytes. Inside the package it
 # hard-codes wasi-sdk 25.0 (the clang that compiles every TU), Rust 1.93.0, and
 # the wasi2ic / ic-wasi-polyfill commits that get linked in. Bumping it changes
-# the wasm hash, so it needs a new WASM-HASHES.md row -- see docker/.
-icpp-pro==6.0.0
+# the wasm hash -- see docker/.
+icpp-pro==7.1.0
 icp-py-core==2.3.1
 # cbor2 is intentionally unpinned: icp-py-core 2.3.1 adds cbor2 6.x compatibility,
 # resolving the frozendict/isinstance(response, dict) breakage that previously
 # required a cbor2<6 pin. See https://github.com/eliezhao/icp-py-core/issues/14.
-# PINNED for the same reason: icpp.toml runs it as post_wasm_function
-# (scripts/optimize_wasm.py), so it rewrites the wasm after linking.
-binaryen.py==0.0.2
+# PINNED for the same reason: since icpp-pro 6.2.0 the globals-limit fix
+# (IC0505) is a built-in post-link step that calls this package's
+# fix_globals_limit(), so it rewrites the wasm after linking. The version's
+# major component IS the bundled Binaryen version (116). 116.0.0 was yanked --
+# its macOS wheels claimed universal2 while bundling a single-arch dylib.
+icpp-binaryen==116.0.1
