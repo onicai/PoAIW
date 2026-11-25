@@ -1,6 +1,6 @@
-wasm_sha256=4f89aa1564470574acc5ae78e5b5f49f78d4f188c252760fa399e726e72d8820
+wasm_sha256=8b79fc5376662afa44a169a607c2adaccb9594f6f597495ef65ef9ab1cd17e9c
 fork_repo=onicai/llama_cpp_onicai_fork
-fork_commit=91c63a2284ff99c5761a27c3865b312fb8eca148
-fork_build_number=10079
-icpp_pro=icpp-pro         version: 6.0.0 wasi-sdk         version: wasi-sdk-25.0 wasi2ic          version: c0f5063e734f8365f1946baf2845d8322cc9bfec ic-wasi-polyfill version: b3ef005140e7eebf7d0b5471ccc3a6d4cbec4ee5 rust             version: 1.93.0 
+fork_commit=702142008552e33844f99dddefc409550166d175
+fork_build_number=11483
+icpp_pro=icpp-pro         version: 7.1.0 wasi-sdk         version: wasi-sdk-25.0 wasi2ic          version: c0f5063e734f8365f1946baf2845d8322cc9bfec ic-wasi-polyfill version: 0af85e782da593f9f239b2f925aa19934516ce2d rust             version: 1.93.0 
 wasi_sdk_clang=clang version 19.1.5-wasi-sdk (https://github.com/llvm/llvm-project ab4b5a2db582958af1ee308a790cfdb42bd24720)
