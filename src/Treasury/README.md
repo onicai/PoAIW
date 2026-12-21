@@ -41,9 +41,6 @@ mops install
 # Deploy
 
 ```bash
-# Generate the bindings for the upload scripts and the frontend
-dfx generate funnai_treasury_canister
-
 # local
 dfx deploy funnai_treasury_canister
 
