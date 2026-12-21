@@ -21,6 +21,7 @@ Tests are organized to verify:
 3. Query endpoints work correctly
 """
 
+import subprocess
 from pathlib import Path
 import pytest
 from icpp.smoketest import call_canister_api
@@ -2977,3 +2978,94 @@ def test__retryCyclesSaleAdmin_unknown(network: str) -> None:
 def test__closeCyclesSaleAdmin_unknown(network: str) -> None:
     """Closing a sale that doesn't exist is refused."""
     assert call("closeCyclesSaleAdmin", "(123_456_789 : nat64)", network) == "(variant { Err = variant { InvalidId } })"
+
+
+# =============================================================================
+# Automatic top-ups of the protocol canisters
+# =============================================================================
+
+NOT_A_LOCAL_CANISTER = "ryjl3-tyaaa-aaaaa-aaaba-cai"
+
+
+def auto_topup_target(canister_id: str, threshold: str, topup: str) -> str:
+    return f'(record {{ canisterId = principal "{canister_id}"; name = "test"; thresholdCycles = {threshold} : nat; topupCycles = {topup} : nat }})'
+
+
+def dfx_update_settings(*args: str) -> None:
+    subprocess.run(["dfx", "canister", "update-settings", CANISTER_NAME, *args], cwd=DFX_JSON_PATH.parent, check=True)
+
+
+@pytest.mark.parametrize(
+    "method, argument",
+    [
+        ("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "1")),
+        ("removeAutoTopupTargetAdmin", f'(principal "{NOT_A_LOCAL_CANISTER}")'),
+        ("setAutoTopupScheduleAdmin", "(record { enabled = false; intervalSeconds = 21_600 : nat })"),
+        ("runAutoTopupAdmin", "()"),
+        ("getAutoTopupAdmin", "()"),
+    ],
+)
+def test__auto_topup_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
+    """Every auto top-up endpoint rejects the anonymous caller."""
+    assert call(method, argument, network) == "(variant { Err = variant { Unauthorized } })"
+
+
+def test__setAutoTopupTargetAdmin_limits(network: str) -> None:
+    """A target needs a threshold, and a top-up between 1 cycle and 50 T."""
+    assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "0", "1"), network)
+    assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "0"), network)
+    assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "50_000_000_000_001"), network)
+
+
+def test__setAutoTopupScheduleAdmin(network: str) -> None:
+    """The interval is at least 10 minutes; enabling and disabling shows in the status."""
+    assert "Need intervalSeconds >= 600" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 599 : nat })", network)
+    assert "variant { Ok" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 600 : nat })", network)
+    assert "enabled = true" in call("getAutoTopupAdmin", "()", network)
+    assert "variant { Ok" in call("setAutoTopupScheduleAdmin", "(record { enabled = false; intervalSeconds = 21_600 : nat })", network)
+    assert "enabled = false" in call("getAutoTopupAdmin", "()", network)
+
+
+def test__autoTopupTarget_list(network: str) -> None:
+    """Add, update and remove a target."""
+    assert "You added auto top-up target" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "1"), network)
+    assert "You updated auto top-up target" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "2", "3"), network)
+    response = call("getAutoTopupAdmin", "()", network)
+    assert response.count(f'principal "{NOT_A_LOCAL_CANISTER}"') == 1 and "thresholdCycles = 2" in response
+    assert "variant { Ok" in call("removeAutoTopupTargetAdmin", f'(principal "{NOT_A_LOCAL_CANISTER}")', network)
+    assert call("removeAutoTopupTargetAdmin", f'(principal "{NOT_A_LOCAL_CANISTER}")', network) == "(variant { Err = variant { InvalidId } })"
+
+
+def test__runAutoTopupAdmin_unreadable_balance(network: str) -> None:
+    """A target whose balance GameState can't read is logged as an error and gets nothing."""
+    call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1_000_000_000_000", "1_000_000_000"), network)
+    try:
+        response = call("runAutoTopupAdmin", "()", network)
+        assert "Reading the balance failed" in response and "sentCycles = 0" in response
+        assert "Reading the balance failed" in call("getAutoTopupAdmin", "()", network)
+    finally:
+        call("removeAutoTopupTargetAdmin", f'(principal "{NOT_A_LOCAL_CANISTER}")', network)
+
+
+def test__runAutoTopupAdmin_tops_up(network: str) -> None:
+    """GameState tops up a target below its threshold, but never below its own buffer.
+
+    GameState is made its own controller so that it can read its own balance; the top-up goes to itself.
+    """
+    if network != "local":
+        pytest.skip("changes the canister's controllers")
+    game_state = call("getCanisterPrincipal", "()", network)[2:-2]
+    dfx_update_settings("--add-controller", game_state)
+    call("setAutoTopupTargetAdmin", auto_topup_target(game_state, "1_000_000_000_000_000_000", "1_000_000_000"), network)
+    try:
+        assert "variant { Ok" in call("setProtocolCyclesBalanceBuffer", "(1_000_000_000 : nat)", network)
+        response = call("runAutoTopupAdmin", "()", network)
+        assert "below its buffer" in response and "sentCycles = 0" in response
+        assert "variant { Ok" in call("setProtocolCyclesBalanceBuffer", "(0 : nat)", network)
+        response = call("runAutoTopupAdmin", "()", network)
+        assert "sentCycles = 1_000_000_000" in response and "error = null" in response
+        assert "sentCycles = 1_000_000_000" in call("getAutoTopupAdmin", "()", network)
+    finally:
+        call("setProtocolCyclesBalanceBuffer", "(400 : nat)", network)
+        call("removeAutoTopupTargetAdmin", f'(principal "{game_state}")', network)
+        dfx_update_settings("--remove-controller", game_state)

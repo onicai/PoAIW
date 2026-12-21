@@ -674,6 +674,40 @@ module Types {
     public type ClosedCyclesSaleResult = Result<ClosedCyclesSale, ApiError>;
     public type ClosedCyclesSalesResult = Result<[ClosedCyclesSale], ApiError>;
 
+    // GameState reads the target's balance with canister_status, so it must be a controller or a
+    // status viewer of the target
+    public type AutoTopupTarget = {
+        canisterId : Principal;
+        name : Text;
+        thresholdCycles : Nat;
+        topupCycles : Nat;
+    };
+
+    public type AutoTopupSchedule = {
+        enabled : Bool;
+        intervalSeconds : Nat;
+    };
+
+    public type AutoTopupRecord = {
+        canisterId : Principal;
+        name : Text;
+        checkedAt : Nat64;
+        balanceCycles : ?Nat;
+        sentCycles : Nat;
+        error : ?Text;
+    };
+
+    public type AutoTopupStatus = {
+        schedule : AutoTopupSchedule;
+        running : Bool;
+        lastRunAt : Nat64;
+        targets : [AutoTopupTarget];
+        log : [AutoTopupRecord]; // top-ups and errors, newest first
+    };
+
+    public type AutoTopupStatusResult = Result<AutoTopupStatus, ApiError>;
+    public type AutoTopupRunResult = Result<[AutoTopupRecord], ApiError>;
+
     public type PriceRecord = {
         price : Nat64;
     };
