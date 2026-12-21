@@ -240,9 +240,6 @@ CANISTER_ID_GAME_STATE_CANISTER=$(dfx canister --network $NETWORK id game_state_
 cd PoAIW/src/mAInerCreator/
 echo "CANISTER_ID_GAME_STATE_CANISTER = $CANISTER_ID_GAME_STATE_CANISTER"
 
-# Generate the bindings for the upload scripts and the frontend
-dfx generate mainer_creator_canister
-
 # Deploy & configure
 dfx deploy   --network $NETWORK mainer_creator_canister --mode [install/reinstall/upgrade]
 dfx canister --network $NETWORK call mainer_creator_canister setMasterCanisterId '("'$CANISTER_ID_GAME_STATE_CANISTER'")'
