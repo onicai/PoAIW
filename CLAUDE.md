@@ -105,8 +105,8 @@ commands.
   `src/<canister>/test` on a local network. Other changes, also in `llms/`, start no run.
 - The same smoke tests run with `make smoketest` in the canister's folder. That stops the
   local dfx network and starts it again empty.
-- Pushing a `release-N` tag on a commit of `main` runs it too, and then publishes a GitHub
-  release with the wasm, Candid and stable-types file of each canister and their sha256.
-  funnAI has its own releases and numbering.
+- Pushing a `release-N` tag on a commit of `main` starts `cicd-ubuntu` too. When it passes, it
+  publishes a GitHub release with the wasm, Candid and stable-types file of each canister and
+  their sha256. funnAI has its own releases and numbering.
 - `verify-wasm` is started by hand. It rebuilds each canister and compares its hash with the
   deployed one.
