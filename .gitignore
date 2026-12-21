@@ -7,6 +7,15 @@ OLD/
 # LLM models
 *.gguf
 
+# claude code
+.claude/
+
+# Cross-agent handoff documents. Local-only, never repo state.
+_handoff/
+
+# The IC identity to deploy this repo to mainnet as. Per developer, per machine.
+.icp-identity
+
 # Various IDEs and Editors
 .vscode/
 .idea/
