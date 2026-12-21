@@ -10567,6 +10567,8 @@ persistent actor class GameStateCanister() = this {
     } = actor ("aaaaa-aa");
 
     transient let MAX_AUTO_TOPUP_CYCLES : Nat = 50 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_THRESHOLD_CYCLES : Nat = 1_000 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_TARGETS : Nat = 50;
     transient let MIN_AUTO_TOPUP_INTERVAL_SECONDS : Nat = 600;
     transient let AUTO_TOPUP_LOG_SIZE : Nat = 200;
 
@@ -10609,7 +10611,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func autoTopupOne(target : Types.AutoTopupTarget) : async* Types.AutoTopupRecord {
+    private func autoTopupOne(target : Types.AutoTopupTarget, runId : Nat) : async* Types.AutoTopupRecord {
         let record : Types.AutoTopupRecord = {
             canisterId = target.canisterId;
             name = target.name;
@@ -10625,6 +10627,9 @@ persistent actor class GameStateCanister() = this {
         };
         if (balance >= target.thresholdCycles) {
             return { record with balanceCycles = ?balance };
+        };
+        if (autoTopupRunId != runId) {
+            return { record with balanceCycles = ?balance; error = ?"A newer run took over" };
         };
         if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + cyclesOwedToBuyers() + target.topupCycles) {
             return { record with balanceCycles = ?balance; error = ?"GameState's balance is below its buffer plus the cycles owed to buyers plus the top-up" };
@@ -10654,7 +10659,7 @@ persistent actor class GameStateCanister() = this {
                 if (autoTopupRunId != runId) {
                     break targets;
                 };
-                let record = await* autoTopupOne(target);
+                let record = await* autoTopupOne(target, runId);
                 records.add(record);
                 if (record.sentCycles > 0 or record.error != null) {
                     D.print("GameState: runAutoTopup - " # debug_show(record));
@@ -10682,10 +10687,17 @@ persistent actor class GameStateCanister() = this {
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (target.thresholdCycles == 0 or target.topupCycles == 0 or target.topupCycles > MAX_AUTO_TOPUP_CYCLES) {
-            return #Err(#Other("Need thresholdCycles > 0 and 0 < topupCycles <= " # Nat.toText(MAX_AUTO_TOPUP_CYCLES)));
+        if (target.thresholdCycles == 0 or target.thresholdCycles > MAX_AUTO_TOPUP_THRESHOLD_CYCLES or target.topupCycles == 0 or target.topupCycles > MAX_AUTO_TOPUP_CYCLES) {
+            return #Err(#Other("Need 0 < thresholdCycles <= " # Nat.toText(MAX_AUTO_TOPUP_THRESHOLD_CYCLES) # " and 0 < topupCycles <= " # Nat.toText(MAX_AUTO_TOPUP_CYCLES)));
+        };
+        // The protocol treats cycles sent straight to a mAIner as an unofficial top-up and burns most of them
+        if (getMainerAgentCanister(Principal.toText(target.canisterId)) != null) {
+            return #Err(#Other("A mAIner can't be an auto top-up target"));
         };
         let others = Array.filter<Types.AutoTopupTarget>(autoTopupTargets, func(t) { t.canisterId != target.canisterId });
+        if (others.size() == autoTopupTargets.size() and autoTopupTargets.size() >= MAX_AUTO_TOPUP_TARGETS) {
+            return #Err(#Other("There are already " # Nat.toText(MAX_AUTO_TOPUP_TARGETS) # " auto top-up targets"));
+        };
         let action = if (others.size() == autoTopupTargets.size()) { "added" } else { "updated" };
         autoTopupTargets := Array.append<Types.AutoTopupTarget>(others, [target]);
         return #Ok({ auth = "You " # action # " auto top-up target " # Principal.toText(target.canisterId) });
