@@ -36,23 +36,23 @@ jobs:
         # Keep in sync with on.push.paths above
         include:
           - canister: Api
-            canister_name: api_canister
+            wasm_name: api_canister
           - canister: ArchiveChallenges
-            canister_name: archive_challenges_canister
+            wasm_name: archive_challenges_canister
           - canister: Challenger
-            canister_name: challenger_ctrlb_canister
+            wasm_name: challenger_ctrlb_canister
           - canister: GameState
-            canister_name: game_state_canister
+            wasm_name: game_state_canister
           - canister: Judge
-            canister_name: judge_ctrlb_canister
+            wasm_name: judge_ctrlb_canister
           - canister: mAIner
-            canister_name: mainer_service_canister
+            wasm_name: mainer_canister
           - canister: mAInerCreator
-            canister_name: mainer_creator_canister
+            wasm_name: mainer_creator_canister
           - canister: Treasury
-            canister_name: funnai_treasury_canister
+            wasm_name: funnai_treasury_canister
           - canister: ckSigner
-            canister_name: ck_signer_canister
+            wasm_name: ck_signer_canister
 
     steps:
       - name: checkout
@@ -77,6 +77,25 @@ jobs:
       - name: build wasm with Docker (reproducible build)
         working-directory: src/${{ matrix.canister }}
         run: make docker-build-wasm
+
+      # Before the smoke tests, which install unpinned tools on the runner
+      - name: record the hashes of the release files
+        working-directory: src/${{ matrix.canister }}/out
+        run: |
+          set -euo pipefail
+          sha256sum ${{ matrix.wasm_name }}.{wasm,did,most} | tee "$RUNNER_TEMP/release-files.sha256"
+
+      - name: upload the release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.wasm_name }}
+          overwrite: true # a re-run after a failed smoke test uploads again
+          path: |
+            src/${{ matrix.canister }}/out/${{ matrix.wasm_name }}.wasm
+            src/${{ matrix.canister }}/out/${{ matrix.wasm_name }}.did
+            src/${{ matrix.canister }}/out/${{ matrix.wasm_name }}.most
+          if-no-files-found: error
+          retention-days: 14
 
       - name: setup python
         uses: actions/setup-python@v5
@@ -117,3 +136,52 @@ jobs:
           set -euo pipefail
           mops install
           make smoketest
+
+      - name: check that the smoke tests ran on the release files
+        working-directory: src/${{ matrix.canister }}/out
+        run: sha256sum -c "$RUNNER_TEMP/release-files.sha256"
+
+  # A pushed release-N tag starts this workflow too: path filters do not apply to tags.
+  release:
+    if: startsWith(github.ref, 'refs/tags/release-')
+    needs: reproducible-build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: check that the commit is on main
+        run: |
+          set -euo pipefail
+          status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+          if [ "$status" != identical ] && [ "$status" != behind ]; then
+            echo "::error::$TAG is not on main (compare says: $status)"
+            exit 1
+          fi
+
+      - name: download the release files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+
+      - name: create the GitHub release
+        working-directory: files
+        run: |
+          set -euo pipefail
+          sha256sum * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          {
+            echo "Built by [CI]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) from commit $GITHUB_SHA."
+            echo
+            echo "sha256 of each file:"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > ../notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file ../notes.md *
