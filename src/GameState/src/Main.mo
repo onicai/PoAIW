@@ -10650,7 +10650,10 @@ persistent actor class GameStateCanister() = this {
         autoTopupRunStartedNs := nowNs();
         let records = Buffer.Buffer<Types.AutoTopupRecord>(autoTopupTargets.size());
         try {
-            for (target in autoTopupTargets.vals()) {
+            label targets for (target in autoTopupTargets.vals()) {
+                if (autoTopupRunId != runId) {
+                    break targets;
+                };
                 let record = await* autoTopupOne(target);
                 records.add(record);
                 if (record.sentCycles > 0 or record.error != null) {
@@ -10659,7 +10662,9 @@ persistent actor class GameStateCanister() = this {
                     autoTopupLog := Array.subArray<Types.AutoTopupRecord>(log, 0, Nat.min(log.size(), AUTO_TOPUP_LOG_SIZE));
                 };
             };
-            autoTopupLastRunAt := Nat64.fromNat(Int.abs(Time.now()));
+            if (autoTopupRunId == runId) {
+                autoTopupLastRunAt := Nat64.fromNat(Int.abs(Time.now()));
+            };
         } catch (e) {
             D.print("GameState: runAutoTopup - failed: " # Error.message(e));
         } finally {
