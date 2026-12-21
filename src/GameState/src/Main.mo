@@ -10580,11 +10580,11 @@ persistent actor class GameStateCanister() = this {
     transient var autoTopupRunStartedNs : Nat = 0;
     transient var autoTopupTimerId : ?Timer.TimerId = null;
 
-    // Cycles still to deliver for sales that GameState pays from its own balance
-    private func ownCyclesOwed() : Nat {
+    // Cycles still to deliver to buyCycles buyers, from GameState's balance or minted at the CMC
+    private func cyclesOwedToBuyers() : Nat {
         var owed = 0;
         for ((_, sale) in Trie.iter(cyclesSales)) {
-            if (not sale.delivered and sale.source == #OwnCycles) {
+            if (not sale.delivered) {
                 owed += sale.cyclesOwed;
             };
         };
@@ -10626,7 +10626,7 @@ persistent actor class GameStateCanister() = this {
         if (balance >= target.thresholdCycles) {
             return { record with balanceCycles = ?balance };
         };
-        if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + ownCyclesOwed() + target.topupCycles) {
+        if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + cyclesOwedToBuyers() + target.topupCycles) {
             return { record with balanceCycles = ?balance; error = ?"GameState's balance is below its buffer plus the cycles owed to buyers plus the top-up" };
         };
         try {
