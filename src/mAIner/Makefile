@@ -98,6 +98,7 @@ docker-build-wasm:
 		cp -r out/* .dfx/$$net/canisters/$(CANISTER_NAME)/; \
 		cp out/$(WASM_NAME).wasm .dfx/$$net/canisters/$(CANISTER_NAME)/$(CANISTER_NAME).wasm; \
 		cp out/$(WASM_NAME).did  .dfx/$$net/canisters/$(CANISTER_NAME)/$(CANISTER_NAME).did; \
+		cp out/$(WASM_NAME).most .dfx/$$net/canisters/$(CANISTER_NAME)/$(CANISTER_NAME).most; \
 	done
 	@echo "Copied dfx build artifacts to .dfx/{$(NETWORKS)}/canisters/$(CANISTER_NAME)/"
 	@echo "  artifact  : out/$(WASM_NAME).wasm            (role-neutral, what you deploy)"

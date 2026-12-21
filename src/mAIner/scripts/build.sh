@@ -25,10 +25,11 @@ mkdir -p ${OUT_DIR}
 echo "Building ${CANISTER_NAME} with dfx, as ${WASM_NAME}..."
 dfx build ${CANISTER_NAME} --network ${NETWORK}
 
-# Copy everything, then re-name the two artifacts we hand onward.
+# Copy everything, then re-name the artifacts we hand onward.
 cp -r ${DFX_DIR}/* ${OUT_DIR}/
 mv ${OUT_DIR}/${CANISTER_NAME}.wasm ${OUT_DIR}/${WASM_NAME}.wasm
 mv ${OUT_DIR}/${CANISTER_NAME}.did  ${OUT_DIR}/${WASM_NAME}.did
+mv ${OUT_DIR}/${CANISTER_NAME}.most ${OUT_DIR}/${WASM_NAME}.most
 
 echo "Wasm hash:"
 sha256sum ${OUT_DIR}/${WASM_NAME}.wasm
