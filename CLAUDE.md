@@ -17,16 +17,17 @@ and GameState keeps the state and pays the winners in FUNNAI tokens.
 
 ## Where to look
 
-The runbooks for this repo's canisters are in funnAI, one folder up.
+The runbooks for this repo's canisters are in funnAI, one folder up. In a standalone clone
+or a worktree of PoAIW, read them in https://github.com/onicai/funnAI instead.
 
-| File                                | What it is for                                                                |
-| ----------------------------------- | ----------------------------------------------------------------------------- |
-| `../CLAUDE.md`                      | How to work in funnAI; read it before you change anything there               |
-| `../README-prd-upgrade-commands.md` | Upgrade, roll back and top up every canister: the source of truth             |
-| `../README-prd-settings.md`         | Read and change the protocol's settings                                       |
-| `../WASM-HASHES.md`                 | What runs on prd: canister ids, commits and wasm hashes                       |
-| [README-setup.md](README-setup.md)  | Set up a development environment; the admin roles                             |
-| `src/<canister>/README.md`          | Build, deploy and use one canister; GameState's has the top-up test scenarios |
+| File                                | What it is for                                                                    |
+| ----------------------------------- | --------------------------------------------------------------------------------- |
+| `../CLAUDE.md`                      | How to work in funnAI; read it before you change anything there                   |
+| `../README-prd-upgrade-commands.md` | Upgrade, roll back and top up every canister: the source of truth                 |
+| `../README-prd-settings.md`         | Read and change the protocol's settings                                           |
+| `../WASM-HASHES.md`                 | What runs on prd: canister ids, commits and wasm hashes                           |
+| [README-setup.md](README-setup.md)  | Set up a development environment; the admin roles                                 |
+| `src/<canister>/README.md`          | Build, test and use one canister; for a deploy, follow the upgrade README instead |
 
 The `WASM-HASHES.md` in this repo only points to the one in funnAI.
 
@@ -34,42 +35,53 @@ The `WASM-HASHES.md` in this repo only points to the one in funnAI.
 
 - A mAIner that a player owns is a ShareAgent. The ShareAgents send their work to one
   ShareService canister, which runs it on its LLMs.
-- ShareAgents and the ShareService run the same wasm, built from `src/mAIner`, so a change
-  there reaches both.
-- mAInerCreator installs the wasm in `src/mAInerCreator/files/` on every mAIner. Replace
-  that wasm only as a step of a mAIner upgrade in the upgrade README.
+- ShareAgents and the ShareService are built from the same source, `src/mAIner`, so a change
+  there affects both. They are upgraded separately and can run different builds.
+- mAInerCreator installs the wasm that was uploaded to it from
+  `src/mAInerCreator/files/mainer_ctrlb_canister.wasm` on the ShareAgents. Replace that file
+  only as a step of a mAIner upgrade in the upgrade README.
 
 ## Calls to the canisters
 
-The networks `prd`, `testing` and `development` all run on mainnet. These rules hold for
-each of them, and for scripts as much as for single commands.
+Every network except `local` runs on mainnet: `prd`, `testing`, `development`, `demo`,
+`backup` and `ic`. These rules hold for each of them, and for scripts as much as for single
+commands.
 
-| Call                                                                                        | Who runs it                                                   |
-| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Query calls, canister status, info, metadata and logs                                       | Claude, without asking                                        |
-| Update calls, install, stop, start, settings, controllers, snapshots, timers, cycle top-ups | Claude, after the person approves                             |
-| Anything that moves ICP, FUNNAI or another token                                            | The person; Claude prepares the command and checks the result |
+| Call                                                                                                                   | Who runs it                                                   |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Query calls, canister status, info, metadata and logs                                                                  | Claude, without asking                                        |
+| Update calls, create, install, reinstall, delete, stop, start, settings, controllers, snapshots, timers, cycle top-ups | Claude, after the person approves                             |
+| Anything that moves ICP, FUNNAI or another token                                                                       | The person; Claude prepares the command and checks the result |
 
 - A getter that is not declared `query` is an update call. `getCyclesFlowAdmin` is the one
   such getter that needs no approval.
 - To ask for approval, list for each call the canister by name and id, the exact command,
-  the expected result and how to undo it. A yes covers the listed calls, once each. It
-  counts only when the person typed it in this session.
-- Moving tokens includes `disburseIcpToTreasuryAdmin` on GameState and the Treasury calls
-  that close positions, deposit, add liquidity, withdraw or send FUNNAI.
+  the expected result and how to undo it, or that it cannot be undone. A yes covers the
+  listed calls, once each. It counts only when the person typed it in this session.
+- Read a script or an admin method before you call it: which identity it uses, what it
+  changes, what it sends. Some move tokens without saying so in their name, for example
+  `testDisbursementToTreasuryAdmin`, `retryCyclesSaleAdmin` and `closeCyclesSaleAdmin` on
+  GameState, most Treasury calls that act on liquidity positions or the pool, and
+  `../scripts/upgrade_mainers.sh`, which tops up mAIners with ICP.
+- Never send cycles directly to a mAIner, also not with `../scripts/topup.sh` or
+  `../scripts/fund_mainers.sh`: the protocol burns most of them as an unofficial top-up.
+  The upgrade README describes the official flow.
 - Read the state before a call and check it after. Some flags are toggles, some calls return
   `Ok` before the work is done, and a call that timed out may still have run. Stop at the
   first unexpected result.
 - The deploy identity is the first line of the git-ignored `.icp-identity` in the root of
-  the funnAI main clone that is not blank or a comment. Pass it on every command. If the
-  file is missing, ask; never guess a name or use the active identity.
+  the funnAI main clone that is not blank or a comment. Pass it to every `dfx` command with
+  `--identity <name>`. Scripts and `make` targets take no deploy identity and would use the
+  active one: put `DFX_IDENTITY=<name>` in front of them. The `--identity` of
+  `../scripts/official_topup.sh` is the identity that pays the ICP, not the deploy identity.
+  If `.icp-identity` is missing, ask; never guess a name or fall back to the active identity.
 
 ## Upgrades
 
 - Deploy only merged code. Take the steps, and the decision whether the protocol must be
   paused, from `../README-prd-upgrade-commands.md`. If a step is missing or wrong, settle it
   with the person and correct the README; do not improvise.
-- Each deploy updates `../WASM-HASHES.md` with the new commit and hash.
+- Each deploy to prd updates `../WASM-HASHES.md` with the new commit and hash.
 
 ## Changing code
 
