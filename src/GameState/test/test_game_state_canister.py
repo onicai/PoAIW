@@ -2991,6 +2991,11 @@ def auto_topup_target(canister_id: str, threshold: str, topup: str) -> str:
     return f'(record {{ canisterId = principal "{canister_id}"; name = "test"; thresholdCycles = {threshold} : nat; topupCycles = {topup} : nat }})'
 
 
+def skip_unless_local(network: str) -> None:
+    if network != "local":
+        pytest.skip("changes the auto top-up targets, schedule or controllers")
+
+
 def dfx_update_settings(*args: str) -> None:
     subprocess.run(["dfx", "canister", "update-settings", CANISTER_NAME, *args], cwd=DFX_JSON_PATH.parent, check=True)
 
@@ -3012,6 +3017,7 @@ def test__auto_topup_anonymous(network: str, identity_anonymous: dict, method: s
 
 def test__setAutoTopupTargetAdmin_limits(network: str) -> None:
     """A target needs a threshold, and a top-up between 1 cycle and 50 T."""
+    skip_unless_local(network)
     assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "0", "1"), network)
     assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "0"), network)
     assert "Need thresholdCycles > 0" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "50_000_000_000_001"), network)
@@ -3019,6 +3025,7 @@ def test__setAutoTopupTargetAdmin_limits(network: str) -> None:
 
 def test__setAutoTopupScheduleAdmin(network: str) -> None:
     """The interval is at least 10 minutes; enabling and disabling shows in the status."""
+    skip_unless_local(network)
     assert "Need intervalSeconds >= 600" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 599 : nat })", network)
     assert "variant { Ok" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 600 : nat })", network)
     assert "enabled = true" in call("getAutoTopupAdmin", "()", network)
@@ -3028,6 +3035,7 @@ def test__setAutoTopupScheduleAdmin(network: str) -> None:
 
 def test__autoTopupTarget_list(network: str) -> None:
     """Add, update and remove a target."""
+    skip_unless_local(network)
     assert "You added auto top-up target" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "1"), network)
     assert "You updated auto top-up target" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "2", "3"), network)
     response = call("getAutoTopupAdmin", "()", network)
@@ -3038,6 +3046,7 @@ def test__autoTopupTarget_list(network: str) -> None:
 
 def test__runAutoTopupAdmin_unreadable_balance(network: str) -> None:
     """A target whose balance GameState can't read is logged as an error and gets nothing."""
+    skip_unless_local(network)
     call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1_000_000_000_000", "1_000_000_000"), network)
     try:
         response = call("runAutoTopupAdmin", "()", network)
@@ -3052,8 +3061,7 @@ def test__runAutoTopupAdmin_tops_up(network: str) -> None:
 
     GameState is made its own controller so that it can read its own balance; the top-up goes to itself.
     """
-    if network != "local":
-        pytest.skip("changes the canister's controllers")
+    skip_unless_local(network)
     game_state = call("getCanisterPrincipal", "()", network)[2:-2]
     dfx_update_settings("--add-controller", game_state)
     call("setAutoTopupTargetAdmin", auto_topup_target(game_state, "1_000_000_000_000_000_000", "1_000_000_000"), network)

@@ -10574,8 +10574,22 @@ persistent actor class GameStateCanister() = this {
     var autoTopupSchedule : Types.AutoTopupSchedule = { enabled = false; intervalSeconds = 6 * 60 * 60 };
     var autoTopupLog : [Types.AutoTopupRecord] = [];
     var autoTopupLastRunAt : Nat64 = 0;
+    transient let AUTO_TOPUP_STALE_RUN_NS : Nat = 60 * 60 * 1_000_000_000;
     transient var autoTopupRunning : Bool = false;
+    transient var autoTopupRunId : Nat = 0;
+    transient var autoTopupRunStartedNs : Nat = 0;
     transient var autoTopupTimerId : ?Timer.TimerId = null;
+
+    // Cycles still to deliver for sales that GameState pays from its own balance
+    private func ownCyclesOwed() : Nat {
+        var owed = 0;
+        for ((_, sale) in Trie.iter(cyclesSales)) {
+            if (not sale.delivered and sale.source == #OwnCycles) {
+                owed += sale.cyclesOwed;
+            };
+        };
+        owed;
+    };
 
     private func restartAutoTopupTimer<system>() {
         switch (autoTopupTimerId) {
@@ -10612,8 +10626,8 @@ persistent actor class GameStateCanister() = this {
         if (balance >= target.thresholdCycles) {
             return { record with balanceCycles = ?balance };
         };
-        if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + target.topupCycles) {
-            return { record with balanceCycles = ?balance; error = ?"GameState's balance is below its buffer plus the top-up" };
+        if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + ownCyclesOwed() + target.topupCycles) {
+            return { record with balanceCycles = ?balance; error = ?"GameState's balance is below its buffer plus the cycles owed to buyers plus the top-up" };
         };
         try {
             Cycles.add<system>(target.topupCycles);
@@ -10624,12 +10638,16 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Returns a record for every target; the log keeps only top-ups and errors
+    // Returns a record for every target; the log keeps only top-ups and errors.
+    // A run that has waited an hour on a call that never returns no longer blocks the next run.
     private func runAutoTopup() : async* ?[Types.AutoTopupRecord] {
-        if (autoTopupRunning) {
+        if (autoTopupRunning and nowNs() < autoTopupRunStartedNs + AUTO_TOPUP_STALE_RUN_NS) {
             return null;
         };
+        autoTopupRunId += 1;
+        let runId = autoTopupRunId;
         autoTopupRunning := true;
+        autoTopupRunStartedNs := nowNs();
         let records = Buffer.Buffer<Types.AutoTopupRecord>(autoTopupTargets.size());
         try {
             for (target in autoTopupTargets.vals()) {
@@ -10645,7 +10663,9 @@ persistent actor class GameStateCanister() = this {
         } catch (e) {
             D.print("GameState: runAutoTopup - failed: " # Error.message(e));
         } finally {
-            autoTopupRunning := false;
+            if (autoTopupRunId == runId) {
+                autoTopupRunning := false;
+            };
         };
         return ?Buffer.toArray(records);
     };
