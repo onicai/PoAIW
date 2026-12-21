@@ -1,7 +1,6 @@
 # Repo specific
 *.log
 OLD/
-CLAUDE.md
 
 .mops/
 
