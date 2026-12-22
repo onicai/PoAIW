@@ -8,12 +8,15 @@ It installs the GameState of the last release first and upgrades it to the new b
   game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm: the new build
   released/game_state_canister.wasm and .did: the release to upgrade from
   icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
+  mainer_creator_stub.wasm: MainerCreatorStub.mo
 """
 
 import base64
 import os
 import re
 import subprocess
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +38,9 @@ ALREADY_REDEEMED = "Already redeemd"
 NOT_DIRECT = "Payment must be sent by the payer with icrc1_transfer or transfer, not pulled with icrc2_transfer_from"
 NOT_PAYER = "Payment was not sent from the main account of the payer"
 CLOSED = "The marketplace is currently closed"
+RUNNING = "This mAIner is being bought right now"
+RESERVATION_SECONDS = 120
+SELLER_AMOUNT = PRICE * 90 // 100 - FEE  # the protocol keeps 10%
 
 
 def icp(*args: str) -> str:
@@ -170,7 +176,7 @@ def net() -> SimpleNamespace:
         ok(call(n.game_state, "addOfficialCanister", f'(record {{ address = "{address}"; subnet = ""; canisterType = variant {{ MainerCreator }} }})'))
 
     n.mainers = {}
-    for i, (name, owner) in enumerate([("sold", SELLER), ("sellers", SELLER), ("buyers", BUYER)]):
+    for i, (name, owner) in enumerate([("sold", SELLER), ("sellers", SELLER), ("buyers", BUYER), ("traded", SELLER)]):
         address = create_canister("3t")
         install(address, "mainer_canister.wasm", "--mode", "install")
         ok(call(address, "setGameStateCanisterId", f'("{n.game_state}")'))
@@ -224,12 +230,12 @@ def create_mainer(net: SimpleNamespace, identity: str, block: int) -> str:
     return call(net.game_state, "createUserMainerAgent", f"(record {{ paymentTransactionBlockId = {block} : nat64; owner = null; mainerConfig = {CONFIG} }})", identity)
 
 
-def list_mainer(net: SimpleNamespace, mainer: str) -> str:
+def list_mainer(net: SimpleNamespace, mainer: str, identity: str = SELLER) -> str:
     return call(
         net.game_state,
         "icrc37_approve_tokens",
         f"(vec {{ record {{ token_id = {PRICE} : nat; approval_info = record {{ spender = {net.account}; from_subaccount = null; expires_at = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }} }})",
-        SELLER,
+        identity,
     )
 
 
@@ -237,16 +243,45 @@ def cancel_listing(net: SimpleNamespace, mainer: str) -> str:
     return call(net.game_state, "icrc37_revoke_token_approvals", f"(vec {{ record {{ token_id = {PRICE} : nat; spender = null; from_subaccount = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }})", SELLER)
 
 
-def reserve(net: SimpleNamespace, mainer: str) -> str:
-    return call(net.game_state, "reserveMarketplaceListedMainer", f'(record {{ address = "{net.mainers[mainer].address}" }})', BUYER)
+def reserve(net: SimpleNamespace, mainer: str, identity: str = BUYER) -> str:
+    return call(net.game_state, "reserveMarketplaceListedMainer", f'(record {{ address = "{net.mainers[mainer].address}" }})', identity)
 
 
-def cancel_reservation(net: SimpleNamespace, mainer: str) -> str:
-    return call(net.game_state, "cancelMarketplaceReservation", f'(record {{ address = "{net.mainers[mainer].address}" }})', BUYER)
+def cancel_reservation(net: SimpleNamespace, mainer: str, identity: str = BUYER) -> str:
+    return call(net.game_state, "cancelMarketplaceReservation", f'(record {{ address = "{net.mainers[mainer].address}" }})', identity)
 
 
-def purchase(net: SimpleNamespace, mainer: str) -> str:
-    return call(net.game_state, "icrc37_transfer_from", f"(vec {{ record {{ token_id = {PRICE} : nat; from = {account(net.ids[SELLER])}; to = {account(net.ids[BUYER])}; spender_subaccount = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }})", BUYER)
+def purchase(net: SimpleNamespace, mainer: str, identity: str = BUYER) -> str:
+    return call(net.game_state, "icrc37_transfer_from", f"(vec {{ record {{ token_id = {PRICE} : nat; from = {account(net.ids[SELLER])}; to = {account(net.ids[identity])}; spender_subaccount = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }})", identity)
+
+
+def owns(net: SimpleNamespace, mainer: str, identity: str) -> bool:
+    return net.mainers[mainer].address in call(net.game_state, "getMainerAgentCanistersForUser", identity=identity, query=True)
+
+
+def is_listed(net: SimpleNamespace, mainer: str) -> bool:
+    return net.mainers[mainer].address in call(net.game_state, "getMarketplaceMainerListings", query=True)
+
+
+def is_reserved(net: SimpleNamespace, mainer: str) -> bool:
+    return "true" in call(net.game_state, "isMainerReservedOnMarketplaceAdmin", f'("{net.mainers[mainer].address}")', query=True)
+
+
+def assert_no_reservation(net: SimpleNamespace, mainer: str) -> None:
+    assert not is_reserved(net, mainer)
+    for identity in (SELLER, BUYER, STRANGER):
+        assert "null" in call(net.game_state, "getUserMarketplaceReservation", identity=identity, query=True)
+
+
+def failures(net: SimpleNamespace) -> list[str]:
+    return re.findall(r'failureReason = "([^"]*)', ok(call(net.game_state, "getMainerTransferFailuresAdmin", query=True)))
+
+
+def wait_until(condition: Callable[[], bool], seconds: int = 60) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timeout"
+        time.sleep(0.5)
 
 
 def test__upgrade_keeps_the_state(net: SimpleNamespace) -> None:
@@ -285,11 +320,13 @@ def test__marketplace_open_and_the_purchase_block(net: SimpleNamespace) -> None:
     ok(reserve(net, "sold"))
     approve(net.game_state, PRICE + FEE, BUYER)
     block = next_block()
-    seller_before = balance(net.ids[SELLER])
+    seller_before, buyer_before = balance(net.ids[SELLER]), balance(net.ids[BUYER])
     ok(purchase(net, "sold"))
-    assert balance(net.ids[SELLER]) > seller_before
-    answer = call(net.game_state, "getMainerAgentCanistersForUser", identity=BUYER, query=True)
-    assert net.mainers["sold"].address in answer
+    assert balance(net.ids[BUYER]) == buyer_before - PRICE - FEE
+    assert balance(net.ids[SELLER]) == seller_before + SELLER_AMOUNT
+    assert owns(net, "sold", BUYER) and not owns(net, "sold", SELLER)
+    assert not is_listed(net, "sold") and not failures(net)
+    assert_no_reservation(net, "sold")
 
     upgrade(net)
     assert "flag = true" in ok(call(net.game_state, "getMarketplaceOpenFlag", query=True))
@@ -299,6 +336,91 @@ def test__marketplace_open_and_the_purchase_block(net: SimpleNamespace) -> None:
 
     ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
     refused(list_mainer(net, "sellers"), CLOSED)
+
+
+# Purchases that fail, and calls during a purchase
+
+
+def test__failed_purchase(net: SimpleNamespace) -> None:
+    """The buyer gets the ICP back, the seller keeps the mAIner, and it is for sale again"""
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(true)"))
+    ok(list_mainer(net, "traded"))
+
+    ok(reserve(net, "traded"))
+    before = balance(net.ids[BUYER])
+    refused(purchase(net, "traded"), "InsufficientAllowance")
+    assert balance(net.ids[BUYER]) == before
+    assert_no_reservation(net, "traded")
+
+    ok(reserve(net, "traded"))
+    approve(net.game_state, PRICE + FEE, BUYER)
+    before = balance(net.ids[BUYER])
+    manage("stop", net.creator)
+    try:
+        refused(purchase(net, "traded"), "ICP refunded")
+    finally:
+        manage("start", net.creator)
+    assert balance(net.ids[BUYER]) == before - 2 * FEE
+    assert owns(net, "traded", SELLER) and not owns(net, "traded", BUYER)
+    assert is_listed(net, "traded") and not failures(net)
+    assert_no_reservation(net, "traded")
+
+
+def test__calls_during_a_purchase(net: SimpleNamespace) -> None:
+    """Nothing changes the reservation until the purchase ends, also not its expiry. The seller is paid even if a later step fails."""
+    install(net.creator, "mainer_creator_stub.wasm", "--mode", "reinstall")
+    call(net.creator, "hold", "(true)")
+    for identity in (BUYER, STRANGER):
+        approve(net.game_state, PRICE + FEE, identity)
+    seller_before, buyer_before, stranger_before = (balance(net.ids[i]) for i in (SELLER, BUYER, STRANGER))
+    ok(reserve(net, "traded"))
+    reserved_at = time.monotonic()
+    refused(purchase(net, "traded", STRANGER), "Unauthorized")
+
+    time.sleep(RESERVATION_SECONDS - 25)
+    assert is_reserved(net, "traded")
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(purchase, net, "traded")
+        try:
+            wait_until(lambda: "true" in call(net.creator, "isWaiting", query=True), 20)
+
+            def assert_locked() -> None:
+                refused(cancel_reservation(net, "traded", SELLER), RUNNING)
+                refused(cancel_reservation(net, "traded", BUYER), RUNNING)
+                refused(reserve(net, "traded", STRANGER), RUNNING)
+                refused(purchase(net, "traded", BUYER), RUNNING)
+                refused(purchase(net, "traded", STRANGER), RUNNING)
+                refused(list_mainer(net, "traded"), RUNNING)
+                assert "Cleared 0" in ok(call(net.game_state, "clearMarketplaceReservationsAdmin"))
+                assert is_reserved(net, "traded") and not is_listed(net, "traded")
+
+            assert_locked()
+            time.sleep(max(0, reserved_at + RESERVATION_SECONDS + 5 - time.monotonic()))
+            assert_locked()
+            assert not running.done()
+        finally:
+            call(net.creator, "hold", "(false)")
+        ok(running.result())
+
+    assert balance(net.ids[SELLER]) == seller_before + SELLER_AMOUNT
+    assert balance(net.ids[BUYER]) == buyer_before - PRICE - FEE
+    assert owns(net, "traded", BUYER) and not owns(net, "traded", SELLER)
+    (failure,) = failures(net)
+    assert failure.startswith("revokeAdminRoleOnMainerCanister failed")
+    assert_no_reservation(net, "traded")
+
+    refused(purchase(net, "traded", STRANGER), "Unauthorized")
+    assert balance(net.ids[STRANGER]) == stranger_before
+
+    # The lock is gone, also when the mAIner is sold again
+    ok(list_mainer(net, "traded", BUYER))
+    ok(reserve(net, "traded", STRANGER))
+    ok(cancel_reservation(net, "traded", STRANGER))
+    assert is_listed(net, "traded")
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
+
+    install(net.creator, "mainer_creator_canister.wasm", "--mode", "reinstall")
+    ok(call(net.creator, "setMasterCanisterId", f'("{net.game_state}")'))
 
 
 # The payment checks
