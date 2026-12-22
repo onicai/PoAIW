@@ -21,6 +21,7 @@ Tests are organized to verify:
 3. Query endpoints work correctly
 """
 
+import re
 import subprocess
 from pathlib import Path
 import pytest
@@ -3067,6 +3068,8 @@ def test__runAutoTopupAdmin_tops_up(network: str) -> None:
     try:
         assert "variant { Ok" in call("setProtocolCyclesBalanceBuffer", "(1_000_000_000 : nat)", network)
         response = call("runAutoTopupAdmin", "()", network)
+        balance = int(re.search(r"balanceCycles = opt ([\d_]+)", response).group(1).replace("_", ""))
+        assert balance < 25_000_000_000_000, f"the test needs GameState below the 25 T threshold, it holds {balance}"
         assert "below its buffer" in response and "sentCycles = 0" in response
         assert "variant { Ok" in call("setProtocolCyclesBalanceBuffer", "(0 : nat)", network)
         response = call("runAutoTopupAdmin", "()", network)
