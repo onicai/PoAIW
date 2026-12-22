@@ -9128,11 +9128,12 @@ persistent actor class GameStateCanister() = this {
         if (protocolFee + ICP_LEDGER_FEE_E8S > reservation.priceE8S) {
             return [?#Err(#GenericError({ error_code = 2; message = "Error calculating seller's amount based on price" }))];
         };
+        let sellerAmountE8s : Nat = reservation.priceE8S - protocolFee - ICP_LEDGER_FEE_E8S;
 
         var settled : Bool = false;
-        marketplacePurchasesRunning.put(mainerAddress, msg.caller);
+        marketplacePurchasesRunning.put(mainerAddress, ());
         try {
-            let result = await* purchaseReservedMainer(reservation, msg.caller, mainerCreatorAddress, protocolFee);
+            let result = await* purchaseReservedMainer(reservation, msg.caller, mainerCreatorAddress, sellerAmountE8s);
             settled := true;
             return [?result];
         } catch (e) {
@@ -9148,9 +9149,9 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // mAIners that are being bought right now, with their buyer. Until the purchase ends, nothing else may
+    // mAIners that are being bought right now. Until the purchase ends, nothing else may
     // change their listing or reservation. Transient: a canister only stops for an upgrade once its calls have ended.
-    transient let marketplacePurchasesRunning : HashMap.HashMap<Text, Principal> = HashMap.HashMap(0, Text.equal, Text.hash);
+    transient let marketplacePurchasesRunning : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
     transient let PURCHASE_RUNNING_MESSAGE : Text = "This mAIner is being bought right now";
 
     private func isMarketplacePurchaseRunning(mainerAddress : Text) : Bool {
@@ -9176,20 +9177,22 @@ persistent actor class GameStateCanister() = this {
     // and a unique memo: the ledger then refuses the second one as a duplicate if the first one went through.
     // #Unknown: the ICP may have moved, so it must not be sent again without a look at the ledger.
     private func transferOnce(send : () -> async* TokenLedger.Result_3) : async* { #Done : Nat; #Refused : Text; #Unknown : Text } {
-        var unanswered : ?Text = null;
+        var lost : Text = "";
         for (_ in Iter.range(1, 2)) {
             try {
-                switch (await* send(), unanswered) {
-                    case (#Ok(blockIndex), _) { return #Done(blockIndex); };
-                    case (#Err(#Duplicate({ duplicate_of })), _) { return #Done(duplicate_of); };
-                    case (#Err(error), null) { return #Refused(debug_show(error)); };
-                    case (#Err(error), ?firstError) { return #Unknown(firstError # ", then " # debug_show(error)); };
+                switch (await* send()) {
+                    case (#Ok(blockIndex)) { return #Done(blockIndex); };
+                    case (#Err(#Duplicate({ duplicate_of }))) { return #Done(duplicate_of); };
+                    case (#Err(error)) {
+                        if (lost == "") { return #Refused(debug_show(error)); };
+                        return #Unknown(lost # debug_show(error));
+                    };
                 };
             } catch (e) {
-                unanswered := ?Error.message(e);
+                lost := lost # "no answer: " # Error.message(e) # "; ";
             };
         };
-        return #Unknown(switch (unanswered) { case (?error) { error }; case (null) { "" } });
+        return #Unknown(lost);
     };
 
     // Pays ICP of a purchase out of the default account. Returns what an admin must know when that failed.
@@ -9216,7 +9219,7 @@ persistent actor class GameStateCanister() = this {
     };
 
     // The caller has checked the reservation and holds the mAIner in marketplacePurchasesRunning
-    private func purchaseReservedMainer(reservation : Types.MainerMarketplaceListing, buyer : Principal, mainerCreatorAddress : Text, protocolFee : Nat) : async* ICRC37.Service.TransferFromResult {
+    private func purchaseReservedMainer(reservation : Types.MainerMarketplaceListing, buyer : Principal, mainerCreatorAddress : Text, sellerAmountE8s : Nat) : async* ICRC37.Service.TransferFromResult {
         let mainerAddress : Text = reservation.address;
         let seller : Principal = reservation.listedBy;
         let priceE8s : Nat = reservation.priceE8S;
@@ -9250,30 +9253,27 @@ persistent actor class GameStateCanister() = this {
 
         // Grant the buyer #AdminQuery on the mAIner canister via mAIner Creator
         let creatorCanisterActor = actor (mainerCreatorAddress) : Types.MainerCreator_Actor;
-        let soldEntry : ?Types.OfficialMainerAgentCanister = getMainerAgentCanister(mainerAddress);
-        let granted : Bool = switch (soldEntry) {
-            case (null) { false };
+        let grantError : ?Text = switch (getMainerAgentCanister(mainerAddress)) {
+            case (null) { ?"mAIner not found" };
             case (?mainerEntry) {
                 try {
                     switch (await creatorCanisterActor.assignAdminRoleOnMainerCanister({ mainerEntry; principal = Principal.toText(buyer); role = #AdminQuery; note = "mAIner owner" })) {
-                        case (#Ok(_)) { true };
-                        case (#Err(error)) {
-                            D.print("GameState: purchaseReservedMainer - assignAdminRoleOnMainerCanister failed: "# debug_show(error));
-                            false;
-                        };
+                        case (#Ok(_)) { null };
+                        case (#Err(error)) { ?debug_show(error) };
                     };
                 } catch (e) {
-                    D.print("GameState: purchaseReservedMainer - assignAdminRoleOnMainerCanister failed: "# Error.message(e));
-                    false;
+                    ?Error.message(e);
                 };
             };
         };
+        D.print("GameState: purchaseReservedMainer - grantError: "# debug_show(grantError));
 
         // Read the entry again: an admin method may have changed it during the calls
-        switch (granted, getMainerAgentCanister(mainerAddress)) {
-            case (true, ?mainerEntry) {
+        let currentEntry : ?Types.OfficialMainerAgentCanister = getMainerAgentCanister(mainerAddress);
+        switch (grantError, currentEntry) {
+            case (null, ?mainerEntry) {
                 if (mainerEntry.ownedBy == seller) {
-                    return await* completeSale(reservation, mainerEntry, buyer, creatorCanisterActor, priceE8s - protocolFee - ICP_LEDGER_FEE_E8S, paymentBlock);
+                    return await* completeSale(reservation, mainerEntry, buyer, creatorCanisterActor, sellerAmountE8s, paymentBlock);
                 };
             };
             case (_) {};
@@ -9285,12 +9285,40 @@ persistent actor class GameStateCanister() = this {
         } catch (e) {
             ?Error.message(e);
         };
-        switch (refundError) {
-            case (null) { #Err(#GenericError({ error_code = 2; message = "Controller update failed, ICP refunded" })) };
+
+        let refundMessage : Text = switch (refundError) {
+            case (null) { "Controller update failed, ICP refunded" };
             case (?error) {
                 recordMarketplaceFailure(reservation, buyer, "Refund to the buyer failed. " # error);
-                #Err(#GenericError({ error_code = 2; message = "Controller update failed, error refunding ICP" }));
+                "Controller update failed, error refunding ICP";
             };
+        };
+
+        // The role can be there even when the grant reported an error, if only its answer was lost
+        switch (currentEntry) {
+            case (?mainerEntry) {
+                if (mainerEntry.ownedBy != buyer) {
+                    let revokeError : ?Text = try { await* revokeMainerRole(creatorCanisterActor, mainerEntry, buyer) } catch (e) { ?Error.message(e) };
+                    switch (grantError, revokeError) {
+                        case (null, ?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed for the refunded buyer: " # error) };
+                        case (_) {};
+                    };
+                };
+            };
+            case (null) {};
+        };
+
+        return #Err(#GenericError({ error_code = 2; message = refundMessage }));
+    };
+
+    private func revokeMainerRole(creatorCanisterActor : Types.MainerCreator_Actor, mainerEntry : Types.OfficialMainerAgentCanister, user : Principal) : async* ?Text {
+        try {
+            switch (await creatorCanisterActor.revokeAdminRoleOnMainerCanister({ mainerEntry; principal = Principal.toText(user) })) {
+                case (#Ok(_)) { null };
+                case (#Err(error)) { ?debug_show(error) };
+            };
+        } catch (e) {
+            ?Error.message(e);
         };
     };
 
@@ -9314,17 +9342,10 @@ persistent actor class GameStateCanister() = this {
 
         // After the grant to the buyer, so the mAIner always has an authorised reader. A role that stays
         // behind is read-only: a privacy leak to clean up, not a way to drain or seize the canister.
-        let revokeError : ?Text = try {
-            switch (await creatorCanisterActor.revokeAdminRoleOnMainerCanister({ mainerEntry; principal = Principal.toText(seller) })) {
-                case (#Ok(_)) { null };
-                case (#Err(error)) { ?debug_show(error) };
-            };
-        } catch (e) {
-            ?Error.message(e);
-        };
+        let revokeError : ?Text = try { await* revokeMainerRole(creatorCanisterActor, mainerEntry, seller) } catch (e) { ?Error.message(e) };
         switch (revokeError) {
             case (null) {};
-            case (?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed: " # error) };
+            case (?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed for the seller: " # error) };
         };
 
         let payoutError : ?Text = try {
