@@ -5741,15 +5741,45 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
+    // mAIners that are being paid or created right now, by owner and creationTimestamp: they have no address yet.
+    // Only one call at a time may work on one of them. Transient: a canister only stops for an upgrade once its calls have ended.
+    transient let mainerCreationsRunning : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
+    transient let MAINER_CREATION_RUNNING_MESSAGE : Text = "This mAIner is being created right now";
+
+    private func mainerCreationKey(owner : Principal, creationTimestamp : Nat64) : Text {
+        Principal.toText(owner) # " " # Nat64.toText(creationTimestamp);
+    };
+
+    private func isMainerCreationRunning(creationKey : Text) : Bool {
+        mainerCreationsRunning.get(creationKey) != null;
+    };
+
     // Function for whitelisted user or Admin to create the Unlocked mAIner agent
     public shared (msg) func whitelistCreateUserMainerAgent(mainerCreationInput : Types.WhitelistMainerCreationInput) : async Types.MainerAgentCanisterResult {
-        if (Principal.isAnonymous(msg.caller)) {
+        let creationKey : Text = mainerCreationKey(msg.caller, mainerCreationInput.creationTimestamp);
+        if (isMainerCreationRunning(creationKey)) {
+            return #Err(#Other(MAINER_CREATION_RUNNING_MESSAGE));
+        };
+        mainerCreationsRunning.put(creationKey, ());
+        try {
+            return await* payUnlockedMainer(mainerCreationInput, msg.caller);
+        } catch (e) {
+            D.print("GameState: whitelistCreateUserMainerAgent - stopped halfway: " # Error.message(e));
+            return #Err(#Other("The mAIner creation stopped halfway: " # Error.message(e)));
+        } finally {
+            mainerCreationsRunning.delete(creationKey);
+        };
+    };
+
+    // The caller holds the mAIner in mainerCreationsRunning
+    private func payUnlockedMainer(mainerCreationInput : Types.WhitelistMainerCreationInput, caller : Principal) : async* Types.MainerAgentCanisterResult {
+        if (Principal.isAnonymous(caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
-        if (PAUSE_WHITELIST_MAINER_CREATION and not Principal.isController(msg.caller)) {
+        if (PAUSE_WHITELIST_MAINER_CREATION and not Principal.isController(caller)) {
             return #Err(#Other("Whitelist mAIner creation is currently paused"));
         };
 
@@ -5801,7 +5831,7 @@ persistent actor class GameStateCanister() = this {
             };
             case (#ShareService) {
                 // Only a controller is allowed to create a shared service canister
-                if (not Principal.isController(msg.caller)) {
+                if (not Principal.isController(caller)) {
                     return #Err(#Unauthorized);
                 };
             };
@@ -5811,7 +5841,7 @@ persistent actor class GameStateCanister() = this {
         D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig: "# debug_show(mainerConfig));
 
         // Verify that the user has an unlocked mAIner entry of the mainerAgentCanisterType type (thus is allowed to create the new mAIner)
-        switch (getUserMainerAgents(msg.caller)) {
+        switch (getUserMainerAgents(caller)) {
             case (null) {
                 return #Err(#Unauthorized);
             };
@@ -5861,7 +5891,7 @@ persistent actor class GameStateCanister() = this {
         switch (mainerConfig.mainerAgentCanisterType) {
             case (#ShareService) {
                 // Skip payment verification in case of ShareService, which is created by an Admin (Controller)
-                if (not Principal.isController(msg.caller)) {
+                if (not Principal.isController(caller)) {
                     return #Err(#Unauthorized);
                 };
                 verifiedPayment := true;
@@ -5870,7 +5900,7 @@ persistent actor class GameStateCanister() = this {
                 let transactionEntryToVerify : Types.RedeemedTransactionBlock = {
                     paymentTransactionBlockId : Nat64 = transactionToVerify;
                     creationTimestamp : Nat64 = creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
+                    redeemedBy : Principal = caller;
                     redeemedFor : Types.RedeemedForOptions = redeemedFor;
                     amount : Nat = amountPaid; // to be updated
                 };
@@ -5889,7 +5919,7 @@ persistent actor class GameStateCanister() = this {
                     };
                     case (_) {
                         // Outcomment this for testing without actual ICP payment
-                        if (Principal.isController(msg.caller)) {
+                        if (Principal.isController(caller)) {
                             verifiedPayment := true; 
                             amountPaid := 6 * Constants.CYCLES_TRILLION; // #own needs this much... TODO: amount is in ICP, not cycles
                             continueForAdminWithoutPaymentVerification := true; // continue with creation
@@ -5911,7 +5941,7 @@ persistent actor class GameStateCanister() = this {
             case (#ShareService) {
                 // Skip handling of funds in case of ShareService, which is created by an Admin (Controller)
                 // We do need a value for cyclesForMainer, because it is used by the creation process
-                if (not Principal.isController(msg.caller)) {
+                if (not Principal.isController(caller)) {
                     D.print("GameState: whitelistCreateUserMainerAgent - ERROR: Not a controller. Only controllers can create a ShareService.");
                     return #Err(#Unauthorized);
                 };
@@ -5922,14 +5952,14 @@ persistent actor class GameStateCanister() = this {
             };
             case (_) {
                 D.print("GameState: whitelistCreateUserMainerAgent - mainerConfig.mainerAgentCanisterType: "# debug_show(mainerConfig.mainerAgentCanisterType));
-                if (Principal.isController(msg.caller) and continueForAdminWithoutPaymentVerification) {
+                if (Principal.isController(caller) and continueForAdminWithoutPaymentVerification) {
                     D.print("GameState: whitelistCreateUserMainerAgent - continueForAdminWithoutPaymentVerification: true");
                     handleResponse := #Ok({cyclesForMainer : Nat = amountPaid; cyclesForProtocol : Nat = 0});
                 } else {
                     let transactionEntry : Types.RedeemedTransactionBlock = {
                         paymentTransactionBlockId : Nat64 = transactionToVerify;
                         creationTimestamp : Nat64 = creationTimestamp;
-                        redeemedBy : Principal = msg.caller;
+                        redeemedBy : Principal = caller;
                         redeemedFor : Types.RedeemedForOptions = redeemedFor;
                         amount : Nat = amountPaid;
                     };
@@ -5958,14 +5988,14 @@ persistent actor class GameStateCanister() = this {
                     canisterType: Types.ProtocolCanisterType = #MainerAgent(mainerConfig.mainerAgentCanisterType);
                     creationTimestamp : Nat64 = mainerCreationInput.creationTimestamp; // Original timestamp (from Unlocked mAIner entry)
                     createdBy : Principal = mainerCreationInput.createdBy; // Original creator (usually admin)
-                    ownedBy : Principal = msg.caller; // User (Admin (controller) in case of ShareService)
+                    ownedBy : Principal = caller; // User (Admin (controller) in case of ShareService)
                     status : Types.CanisterStatus = #Paid;
                     mainerConfig : Types.MainerConfigurationInput = updatedMainerConfig;
                 };
                 let newTransactionEntry : Types.RedeemedTransactionBlock = {
                     paymentTransactionBlockId : Nat64 = transactionToVerify;
                     creationTimestamp : Nat64 = canisterEntry.creationTimestamp;
-                    redeemedBy : Principal = msg.caller;
+                    redeemedBy : Principal = caller;
                     redeemedFor : Types.RedeemedForOptions = redeemedFor;
                     amount : Nat = amountPaid;
                 };
@@ -5996,16 +6026,33 @@ persistent actor class GameStateCanister() = this {
 
     // Function for user to create a new mAIner agent Controller canister
     public shared (msg) func spinUpMainerControllerCanister(mainerInfo : Types.OfficialMainerAgentCanister) : async Types.MainerAgentCanisterResult {
-        if (Principal.isAnonymous(msg.caller)) {
+        let creationKey : Text = mainerCreationKey(mainerInfo.ownedBy, mainerInfo.creationTimestamp);
+        if (isMainerCreationRunning(creationKey)) {
+            return #Err(#Other(MAINER_CREATION_RUNNING_MESSAGE));
+        };
+        mainerCreationsRunning.put(creationKey, ());
+        try {
+            return await* spinUpPaidMainer(mainerInfo, msg.caller);
+        } catch (e) {
+            D.print("GameState: spinUpMainerControllerCanister - stopped halfway: " # Error.message(e));
+            return #Err(#Other("The mAIner creation stopped halfway: " # Error.message(e)));
+        } finally {
+            mainerCreationsRunning.delete(creationKey);
+        };
+    };
+
+    // The caller holds the mAIner in mainerCreationsRunning
+    private func spinUpPaidMainer(mainerInfo : Types.OfficialMainerAgentCanister, caller : Principal) : async* Types.MainerAgentCanisterResult {
+        if (Principal.isAnonymous(caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
         D.print("GameState: spinUpMainerControllerCanister - Entered with mainerInfo: "# debug_show(mainerInfo));
 
         // Sanity checks on mAIner info
-        if (not Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+        if (not Principal.equal(mainerInfo.ownedBy, caller)) {
             // Only the same user may continue with the creation flow
             D.print("GameState: spinUpMainerControllerCanister - 01 ");
             return #Err(#Unauthorized);
@@ -6033,7 +6080,7 @@ persistent actor class GameStateCanister() = this {
         };
 
         // Verify existing mAIner entry
-        switch (getUserMainerAgents(msg.caller)) {
+        switch (getUserMainerAgents(caller)) {
             case (null) {
                 D.print("GameState: spinUpMainerControllerCanister - 03 ");
                 return #Err(#Unauthorized);
@@ -6211,19 +6258,36 @@ persistent actor class GameStateCanister() = this {
 
     // Function for admin to finish the setup of a user's mAIner agent Controller canister (if any issues arose)
     public shared (msg) func completeMainerSetupForUserAdmin(mainerInfo : Types.OfficialMainerAgentCanister) : async Types.MainerAgentCanisterResult {
-        if (Principal.isAnonymous(msg.caller)) {
+        let creationKey : Text = mainerCreationKey(mainerInfo.ownedBy, mainerInfo.creationTimestamp);
+        if (isMainerCreationRunning(creationKey)) {
+            return #Err(#Other(MAINER_CREATION_RUNNING_MESSAGE));
+        };
+        mainerCreationsRunning.put(creationKey, ());
+        try {
+            return await* completeMainerSetup(mainerInfo, msg.caller);
+        } catch (e) {
+            D.print("GameState: completeMainerSetupForUserAdmin - stopped halfway: " # Error.message(e));
+            return #Err(#Other("The mAIner creation stopped halfway: " # Error.message(e)));
+        } finally {
+            mainerCreationsRunning.delete(creationKey);
+        };
+    };
+
+    // The caller holds the mAIner in mainerCreationsRunning
+    private func completeMainerSetup(mainerInfo : Types.OfficialMainerAgentCanister, caller : Principal) : async* Types.MainerAgentCanisterResult {
+        if (Principal.isAnonymous(caller)) {
             return #Err(#Unauthorized);
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not Principal.isController(caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
         D.print("GameState: completeMainerSetupForUserAdmin - Entered with mainerInfo: "# debug_show(mainerInfo));
 
         // Sanity checks on mAIner info
-        if (Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+        if (Principal.equal(mainerInfo.ownedBy, caller)) {
             D.print("GameState: completeMainerSetupForUserAdmin - 01 ");
             return #Err(#Unauthorized);
         };
@@ -6407,19 +6471,37 @@ persistent actor class GameStateCanister() = this {
 
     // Function for admin to create a new mAIner agent Controller canister for a user
     public shared (msg) func spinUpMainerControllerCanisterForUserAdmin(mainerInfo : Types.OfficialMainerAgentCanister) : async Types.MainerAgentCanisterResult {
-        if (Principal.isAnonymous(msg.caller)) {
+        let creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+        let creationKey : Text = mainerCreationKey(mainerInfo.ownedBy, creationTimestamp);
+        if (isMainerCreationRunning(creationKey)) {
+            return #Err(#Other(MAINER_CREATION_RUNNING_MESSAGE));
+        };
+        mainerCreationsRunning.put(creationKey, ());
+        try {
+            return await* spinUpMainerForUser(mainerInfo, msg.caller, creationTimestamp);
+        } catch (e) {
+            D.print("GameState: spinUpMainerControllerCanisterForUserAdmin - stopped halfway: " # Error.message(e));
+            return #Err(#Other("The mAIner creation stopped halfway: " # Error.message(e)));
+        } finally {
+            mainerCreationsRunning.delete(creationKey);
+        };
+    };
+
+    // The caller holds the mAIner in mainerCreationsRunning
+    private func spinUpMainerForUser(mainerInfo : Types.OfficialMainerAgentCanister, caller : Principal, creationTimestamp : Nat64) : async* Types.MainerAgentCanisterResult {
+        if (Principal.isAnonymous(caller)) {
             return #Err(#Unauthorized);
         };
-        if (not Principal.isController(msg.caller)) {
+        if (not Principal.isController(caller)) {
             return #Err(#Unauthorized);
         };
-        if (PAUSE_PROTOCOL and not Principal.isController(msg.caller)) {
+        if (PAUSE_PROTOCOL and not Principal.isController(caller)) {
             return #Err(#Other("Protocol is currently paused"));
         };
         D.print("GameState: spinUpMainerControllerCanisterForUserAdmin - Entered with mainerInfo: "# debug_show(mainerInfo));
 
         // Sanity checks on mAIner info
-        if (Principal.equal(mainerInfo.ownedBy, msg.caller)) {
+        if (Principal.equal(mainerInfo.ownedBy, caller)) {
             D.print("GameState: spinUpMainerControllerCanisterForUserAdmin - 01 ");
             return #Err(#Unauthorized);
         };
@@ -6452,8 +6534,8 @@ persistent actor class GameStateCanister() = this {
             address : Text = mainerInfo.address;
             subnet : Text = mainerInfo.subnet;
             canisterType: Types.ProtocolCanisterType = mainerInfo.canisterType;
-            creationTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-            createdBy : Principal = msg.caller;
+            creationTimestamp : Nat64 = creationTimestamp;
+            createdBy : Principal = caller;
             ownedBy : Principal = mainerInfo.ownedBy;
             status : Types.CanisterStatus = #ControllerCreationInProgress; // only field updated
             mainerConfig : Types.MainerConfigurationInput = mainerInfo.mainerConfig;
@@ -7252,13 +7334,18 @@ persistent actor class GameStateCanister() = this {
                 return #Err(#Other("Unsupported")); 
             }
         };
+        // The owner of a known mAIner only changes in a sale: the caller may have read the entry before one
+        let ownedBy : Principal = switch (getMainerAgentCanister(canisterEntryToAdd.address)) {
+            case (?knownEntry) { knownEntry.ownedBy };
+            case (null) { canisterEntryToAdd.ownedBy };
+        };
         let canisterEntry : Types.OfficialMainerAgentCanister = {
             address : Text = canisterEntryToAdd.address;
             subnet : Text = canisterEntryToAdd.subnet;
             canisterType: Types.ProtocolCanisterType = canisterEntryToAdd.canisterType;
             creationTimestamp : Nat64 = canisterEntryToAdd.creationTimestamp;
             createdBy : Principal = canisterEntryToAdd.createdBy;
-            ownedBy : Principal = canisterEntryToAdd.ownedBy;
+            ownedBy : Principal = ownedBy;
             status : Types.CanisterStatus = canisterEntryToAdd.status;
             mainerConfig : Types.MainerConfigurationInput = canisterEntryToAdd.mainerConfig;
         };

@@ -1,4 +1,4 @@
-"""Test the payment checks and the marketplace switch of GameState against a real ICP ledger
+"""Test the payment checks, the marketplace, and mAIner creation and upgrades of GameState against a real ICP ledger
 
 The smoke tests in ../test run on a dfx network without an ICP ledger, so they can't make a payment.
 This suite runs on an icp-cli local network, which has the ICP ledger, the CMC and the cycles ledger.
@@ -16,8 +16,9 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,7 @@ NOT_DIRECT = "Payment must be sent by the payer with icrc1_transfer or transfer,
 NOT_PAYER = "Payment was not sent from the main account of the payer"
 CLOSED = "The marketplace is currently closed"
 RUNNING = "This mAIner is being bought right now"
+CREATING = "This mAIner is being created right now"
 RESERVATION_SECONDS = 120
 SELLER_AMOUNT = PRICE * 90 // 100 - FEE  # the protocol keeps 10%
 
@@ -166,7 +168,7 @@ def net() -> SimpleNamespace:
     # Only a registered mAInerCreator may add a mAIner that a user owns, and an entry can't be removed. So an
     # identity is registered too. GameState buys through the first entry of its HashMap, by hash: the real
     # mAInerCreator must come first (an even hash) and the registrar second (an odd one).
-    registrar, registrar_principal = next(r for r in map(registrar_identity, range(100)) if text_hash(r[1]) % 2 == 1)
+    n.registrar, registrar_principal = next(r for r in map(registrar_identity, range(100)) if text_hash(r[1]) % 2 == 1)
     n.creator = create_canister("5t")
     while text_hash(n.creator) % 2 == 1:
         n.creator = create_canister("5t")
@@ -183,7 +185,7 @@ def net() -> SimpleNamespace:
         manage("settings", "update", address, "--add-controller", n.creator, "-f")
         ok(call(address, "assignAdminRole", f'(record {{ "principal" = "{ids[owner]}"; role = variant {{ AdminQuery }}; note = "mAIner owner" }})'))
         n.mainers[name] = SimpleNamespace(address=address, timestamp=i + 1)
-        ok(call(n.game_state, "addMainerAgentCanister", f"(record {{ {mainer_fields(address, ids[owner], i + 1)} }})", registrar))
+        ok(call(n.game_state, "addMainerAgentCanister", f"(record {{ {mainer_fields(address, ids[owner], i + 1)} }})", n.registrar))
 
     ok(call(n.game_state, "setProtocolCyclesBalanceBuffer", "(0 : nat)"))
     ok(call(n.game_state, "setIcpForShareAgentAdmin", "(1 : nat64)"))
@@ -228,6 +230,31 @@ def top_up_any(net: SimpleNamespace, mainer: str, identity: str, block: int) -> 
 
 def create_mainer(net: SimpleNamespace, identity: str, block: int) -> str:
     return call(net.game_state, "createUserMainerAgent", f"(record {{ paymentTransactionBlockId = {block} : nat64; owner = null; mainerConfig = {CONFIG} }})", identity)
+
+
+def creation(net: SimpleNamespace, method: str, owner: str, timestamp: int, identity: str = "", status: str = "Paid", cycles: int = 0) -> str:
+    fields = mainer_fields("", net.ids[owner], timestamp, status).replace("cyclesForMainer = 0", f"cyclesForMainer = {cycles}")
+    return call(net.game_state, method, f"(record {{ {fields} }})", identity or owner)
+
+
+def spin_up(net: SimpleNamespace, owner: str, timestamp: int, status: str = "Paid") -> str:
+    return creation(net, "spinUpMainerControllerCanister", owner, timestamp, status=status)
+
+
+def timestamps(answer: str) -> list[int]:
+    return [int(t) for t in re.findall(r"creationTimestamp = (\d+)", answer)]
+
+
+def mainers_of(net: SimpleNamespace, identity: str) -> str:
+    return call(net.game_state, "getMainerAgentCanistersForUser", identity=identity, query=True)
+
+
+def created(net: SimpleNamespace) -> int:
+    return int(re.search(r"\d+", call(net.creator, "getCreated", query=True)).group())
+
+
+def use_stub_as_share_service(net: SimpleNamespace) -> None:
+    ok(call(net.game_state, "addOfficialCanister", f'(record {{ address = "{net.creator}"; subnet = ""; canisterType = variant {{ MainerAgent = variant {{ ShareService }} }} }})'))
 
 
 def list_mainer(net: SimpleNamespace, mainer: str, identity: str = SELLER) -> str:
@@ -284,6 +311,28 @@ def wait_until(condition: Callable[[], bool], seconds: int = 60) -> None:
     while not condition():
         assert time.monotonic() < deadline, "timeout"
         time.sleep(0.5)
+
+
+@pytest.fixture
+def stub(net: SimpleNamespace) -> Iterator[None]:
+    """MainerCreatorStub.mo in place of the real mAInerCreator"""
+    install(net.creator, "mainer_creator_stub.wasm", "--mode", "reinstall")
+    yield
+    install(net.creator, "mainer_creator_canister.wasm", "--mode", "reinstall")
+    ok(call(net.creator, "setMasterCanisterId", f'("{net.game_state}")'))
+
+
+@contextmanager
+def held(net: SimpleNamespace, method: str, action: Callable[[], str]) -> Iterator[Future[str]]:
+    """Run the action in the background, and hold it in the stub's method until the end of the with block"""
+    call(net.creator, "hold", f'("{method}")')
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(action)
+        try:
+            wait_until(lambda: "true" in call(net.creator, "isWaiting", query=True), 20)
+            yield running
+        finally:
+            call(net.creator, "hold", '("")')
 
 
 def test__upgrade_keeps_the_state(net: SimpleNamespace) -> None:
@@ -368,10 +417,8 @@ def test__failed_purchase(net: SimpleNamespace) -> None:
     assert_no_reservation(net, "traded")
 
 
-def test__calls_during_a_purchase(net: SimpleNamespace) -> None:
+def test__calls_during_a_purchase(net: SimpleNamespace, stub: None) -> None:
     """Nothing changes the reservation until the purchase ends, also not its expiry. The seller is paid even if a later step fails."""
-    install(net.creator, "mainer_creator_stub.wasm", "--mode", "reinstall")
-    call(net.creator, "hold", "(true)")
     for identity in (BUYER, STRANGER):
         approve(net.game_state, PRICE + FEE, identity)
     seller_before, buyer_before, stranger_before = (balance(net.ids[i]) for i in (SELLER, BUYER, STRANGER))
@@ -381,28 +428,23 @@ def test__calls_during_a_purchase(net: SimpleNamespace) -> None:
 
     time.sleep(RESERVATION_SECONDS - 25)
     assert is_reserved(net, "traded")
-    with ThreadPoolExecutor(1) as pool:
-        running = pool.submit(purchase, net, "traded")
-        try:
-            wait_until(lambda: "true" in call(net.creator, "isWaiting", query=True), 20)
 
-            def assert_locked() -> None:
-                refused(cancel_reservation(net, "traded", SELLER), RUNNING)
-                refused(cancel_reservation(net, "traded", BUYER), RUNNING)
-                refused(reserve(net, "traded", STRANGER), RUNNING)
-                refused(purchase(net, "traded", BUYER), RUNNING)
-                refused(purchase(net, "traded", STRANGER), RUNNING)
-                refused(list_mainer(net, "traded"), RUNNING)
-                assert "Cleared 0" in ok(call(net.game_state, "clearMarketplaceReservationsAdmin"))
-                assert is_reserved(net, "traded") and not is_listed(net, "traded")
+    def assert_locked() -> None:
+        refused(cancel_reservation(net, "traded", SELLER), RUNNING)
+        refused(cancel_reservation(net, "traded", BUYER), RUNNING)
+        refused(reserve(net, "traded", STRANGER), RUNNING)
+        refused(purchase(net, "traded", BUYER), RUNNING)
+        refused(purchase(net, "traded", STRANGER), RUNNING)
+        refused(list_mainer(net, "traded"), RUNNING)
+        assert "Cleared 0" in ok(call(net.game_state, "clearMarketplaceReservationsAdmin"))
+        assert is_reserved(net, "traded") and not is_listed(net, "traded")
 
-            assert_locked()
-            time.sleep(max(0, reserved_at + RESERVATION_SECONDS + 5 - time.monotonic()))
-            assert_locked()
-            assert not running.done()
-        finally:
-            call(net.creator, "hold", "(false)")
-        ok(running.result())
+    with held(net, "assignAdminRoleOnMainerCanister", lambda: purchase(net, "traded")) as running:
+        assert_locked()
+        time.sleep(max(0, reserved_at + RESERVATION_SECONDS + 5 - time.monotonic()))
+        assert_locked()
+        assert not running.done()
+    ok(running.result())
 
     assert balance(net.ids[SELLER]) == seller_before + SELLER_AMOUNT
     assert balance(net.ids[BUYER]) == buyer_before - PRICE - FEE
@@ -420,9 +462,6 @@ def test__calls_during_a_purchase(net: SimpleNamespace) -> None:
     ok(cancel_reservation(net, "traded", STRANGER))
     assert is_listed(net, "traded")
     ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
-
-    install(net.creator, "mainer_creator_canister.wasm", "--mode", "reinstall")
-    ok(call(net.creator, "setMasterCanisterId", f'("{net.game_state}")'))
 
 
 # The payment checks
@@ -476,7 +515,11 @@ def test__whitelist_create_mainer(net: SimpleNamespace) -> None:
 
     refused(create(transfer(net.account, ICP, STRANGER)), "Payment verification failed")
     refused(create(pull(net.ids[BUYER], net.account, ICP, STRANGER, "null")), "Payment verification failed")
-    assert "Paid" in ok(create(transfer(net.account, ICP, BUYER)))
+    blocks = [transfer(net.account, ICP, BUYER) for _ in range(2)]
+    with ThreadPoolExecutor(2) as pool:
+        answers = sorted(pool.map(create, blocks), key=lambda a: "Err" in a)
+    assert "Paid" in ok(answers[0])
+    assert "Err" in answers[1], answers
 
 
 def test__admin_completes_a_top_up(net: SimpleNamespace) -> None:
@@ -515,3 +558,87 @@ def test__funnai_top_up(net: SimpleNamespace) -> None:
     approve(net.ids[STRANGER], 10 * ICP, BUYER, ledger)
     refused(top_up(net, "buyers", BUYER, pull(net.ids[BUYER], net.account, ICP, STRANGER, "null", ledger), method), "Payment verification failed")
     ok(top_up(net, "buyers", BUYER, transfer(net.account, ICP, BUYER, ledger=ledger), method))
+
+
+# mAIner creation and upgrades
+
+
+ADMIN_CYCLES = 2_000_000_000_000
+
+
+@pytest.mark.parametrize("method", ["health", "createCanister"])
+def test__a_paid_mainer_is_created_once(net: SimpleNamespace, stub: None, method: str) -> None:
+    use_stub_as_share_service(net)
+    (timestamp,) = timestamps(ok(create_mainer(net, BUYER, transfer(net.account, ICP, BUYER))))
+    with held(net, method, lambda: spin_up(net, BUYER, timestamp)) as running:
+        for status in ("Paid", "ControllerCreationInProgress"):
+            refused(spin_up(net, BUYER, timestamp, status), CREATING)
+        refused(creation(net, "completeMainerSetupForUserAdmin", BUYER, timestamp, ADMIN, cycles=ADMIN_CYCLES), CREATING)
+        assert not running.done()
+    assert "Running" in ok(running.result())
+
+    refused(spin_up(net, BUYER, timestamp), "InvalidId")
+    refused(spin_up(net, BUYER, timestamp, "ControllerCreationInProgress"), "InvalidId")
+    refused(creation(net, "completeMainerSetupForUserAdmin", BUYER, timestamp, ADMIN, cycles=ADMIN_CYCLES), "InvalidId")
+    assert created(net) == 1
+    assert timestamps(mainers_of(net, BUYER)).count(timestamp) == 1
+
+
+def test__a_failed_creation_can_be_retried(net: SimpleNamespace, stub: None) -> None:
+    """By the owner and by an admin. The second failure is in GameState's own code, after a wait."""
+    use_stub_as_share_service(net)
+    for retry in (
+        lambda t: spin_up(net, BUYER, t, "ControllerCreationInProgress"),
+        lambda t: creation(net, "completeMainerSetupForUserAdmin", BUYER, t, ADMIN, cycles=ADMIN_CYCLES),
+    ):
+        before = created(net)
+        (timestamp,) = timestamps(ok(create_mainer(net, BUYER, transfer(net.account, ICP, BUYER))))
+        call(net.creator, "refuseCreation", "(true)")
+        refused(spin_up(net, BUYER, timestamp), "stopped halfway")
+        call(net.creator, "refuseCreation", "(false)")
+        with pytest.raises(AssertionError, match="Not enough cycles"):
+            creation(net, "completeMainerSetupForUserAdmin", BUYER, timestamp, ADMIN, cycles=1)
+        assert "Running" in ok(retry(timestamp))
+        assert created(net) == before + 1
+        assert timestamps(mainers_of(net, BUYER)).count(timestamp) == 1
+
+
+def test__an_admin_creates_a_mainer(net: SimpleNamespace, stub: None) -> None:
+    """The new owner can't start the creation again while it runs"""
+    use_stub_as_share_service(net)
+    known = timestamps(mainers_of(net, STRANGER))
+    method = "spinUpMainerControllerCanisterForUserAdmin"
+    with held(net, "createCanister", lambda: creation(net, method, STRANGER, 0, ADMIN, cycles=ADMIN_CYCLES)) as running:
+        (timestamp,) = set(timestamps(mainers_of(net, STRANGER))) - set(known)
+        refused(spin_up(net, STRANGER, timestamp, "ControllerCreationInProgress"), CREATING)
+    assert "Running" in ok(running.result())
+    assert created(net) == 1
+    assert timestamps(mainers_of(net, STRANGER)).count(timestamp) == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "seller", "buyer"),
+    [("upgradeMainerControllerAdmin", BUYER, STRANGER), ("reinstallMainerControllerAdmin", STRANGER, BUYER)],
+)
+def test__a_sale_during_an_upgrade_stands(net: SimpleNamespace, stub: None, method: str, seller: str, buyer: str) -> None:
+    """Also when the mAInerCreator reports the owner that it got at the start"""
+    use_stub_as_share_service(net)
+    mainer = net.mainers["traded"]
+    assert owns(net, "traded", seller)
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(true)"))
+    ok(list_mainer(net, "traded", seller))
+    ok(reserve(net, "traded", buyer))
+    approve(net.game_state, PRICE + FEE, buyer)
+
+    with held(net, "health", lambda: call(net.game_state, method, f'(record {{ canisterAddress = "{mainer.address}" }})')) as running:
+        ok(purchase(net, "traded", buyer))
+        assert not running.done()
+    assert "in Progress" in ok(running.result())
+    assert owns(net, "traded", buyer) and not owns(net, "traded", seller)
+
+    report = mainer_fields(mainer.address, net.ids[seller], mainer.timestamp)
+    answer = ok(call(net.game_state, "addMainerAgentCanister", f"(record {{ {report} }})", net.registrar))
+    assert "Running" in answer and f'ownedBy = principal "{net.ids[buyer]}"' in answer
+    assert owns(net, "traded", buyer) and not owns(net, "traded", seller)
+    assert mainers_of(net, buyer).count(mainer.address) == 1
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
