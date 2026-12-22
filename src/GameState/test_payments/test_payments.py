@@ -32,7 +32,7 @@ MEMO_WEBSITE = "opt vec {173:nat8}"
 ADMIN, SELLER, BUYER, STRANGER = "pay-admin", "pay-seller", "pay-buyer", "pay-stranger"
 
 ALREADY_REDEEMED = "Already redeemd"
-NOT_DIRECT = "Payment was not a direct transfer"
+NOT_DIRECT = "Payment must be sent by the payer with icrc1_transfer or transfer, not pulled with icrc2_transfer_from"
 NOT_PAYER = "Payment was not sent from the main account of the payer"
 CLOSED = "The marketplace is currently closed"
 

@@ -236,8 +236,8 @@ The change rolls out in three phases:
 | 5 | Front-run: attacker redeems a third-party's block to a different mAIner | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> doesn't bind to target mAIner <ADDRESS>"))` | same | same |
 | 6 | Missing or invalid memo on ungated endpoint | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` | same | same |
 | 7 | Anonymous caller | either | `Err(Unauthorized)` | same | same |
-| 8 | Payment pulled by a spender | either | `Err(Other("Payment was not a direct transfer"))` | same | same |
-| 9 | Payment from an account other than the caller's main account | `topUpCyclesForMainerAgent` | `Err(Other("Payment was not sent from the main account of the payer"))` | same | same |
+| 8 | Payment pulled by a spender | either | `Err(Other("Payment verification failed: Payment must be sent by the payer with icrc1_transfer or transfer, not pulled with icrc2_transfer_from"))` | same | same |
+| 9 | Payment from an account other than the caller's main account | `topUpCyclesForMainerAgent` | `Err(Other("Payment verification failed: Payment was not sent from the main account of the payer"))` | same | same |
 
 ## Testing
 

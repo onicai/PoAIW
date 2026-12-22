@@ -5250,7 +5250,7 @@ persistent actor class GameStateCanister() = this {
     // create a mAIner without the payment, and marks the block as redeemed.
     private func checkPayer(paidFrom : Blob, isPulledBySpender : Bool, payer : ?Principal) : ?Text {
         if (isPulledBySpender) {
-            return ?"Payment was not a direct transfer";
+            return ?"Payment must be sent by the payer with icrc1_transfer or transfer, not pulled with icrc2_transfer_from";
         };
         switch (payer) {
             case (?principal) {
