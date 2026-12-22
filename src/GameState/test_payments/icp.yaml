@@ -1,0 +1,7 @@
+# The local network of test_payments.py. The test creates and installs the canisters itself.
+canisters: []
+networks:
+  - name: local
+    mode: managed
+    gateway:
+      port: 0

@@ -194,6 +194,16 @@ dfx canister call game_state_canister toggleDisburseFundsToTreasuryFlagAdmin --n
 dfx canister call game_state_canister getDisburseFundsToTreasuryFlag --network $NETWORK
 ```
 
+# Marketplace switch
+
+While the marketplace is closed, GameState refuses new listings, reservations and purchases, before it takes any ICP. Cancelling a listing or a reservation still works. It is closed after a fresh install, and after the first upgrade to a version that has the switch; later upgrades keep the value.
+
+```bash
+dfx canister call game_state_canister getMarketplaceOpenFlag --network $NETWORK
+dfx canister call game_state_canister setMarketplaceOpenAdmin '(false)' --network $NETWORK   # close
+dfx canister call game_state_canister setMarketplaceOpenAdmin '(true)' --network $NETWORK    # open
+```
+
 # Top-up scenarios
 
 GameState exposes two top-up endpoints:
@@ -203,6 +213,8 @@ GameState exposes two top-up endpoints:
 
 The **ungated** endpoint requires the ICP payment to include an ICRC-1 memo blob whose first byte is `0xAD` (the `MEMO_PAYMENT` marker) followed by the raw principal bytes of the target mAIner. Without this binding, the redeem is rejected. This prevents an attacker from front-running a third-party's transfer and redirecting the cycles to a different mAIner.
 
+Both endpoints accept only a direct transfer: a payment that a spender pulled with `icrc2_transfer_from` is refused. The **gated** endpoint, and the creation of a mAIner, also require that the payment came from the caller's main account (no subaccount). On the ungated endpoint anyone may have paid, because the memo names the mAIner. So a payment made by one principal and redeemed by another, as `funnAI/scripts/official_topup.sh` does, goes through the ungated endpoint with a bound memo.
+
 Errors that reject a memo include the offending block ID and target mAIner address, e.g. `Memo of payment block 12345 doesn't bind to target mAIner xxxxx-cai`.
 
 ## Rollout phases
@@ -211,7 +223,7 @@ The change rolls out in three phases:
 
 - **Phase 1 — GameState upgraded, frontend not yet upgraded.** The new canister code is live: ungated `topUpCyclesForAnyMainerAgent` strictly requires the bound memo; gated `topUpCyclesForMainerAgent` accepts both the bound memo and the legacy 1-byte memo `[0xAD]`. The deployed frontend is still the old version, so it sends the legacy memo — that's fine because the gated endpoint dual-accepts.
 - **Phase 2 — Frontend upgraded; migration window.** The new frontend is deployed and now sends the bound memo. Cached browsers may still have the old frontend, so the gated endpoint continues to dual-accept. This window stays open until legacy memo usage drops to ~zero (target ≥30 days, monitor `D.print` logs).
-- **Phase 3 — Legacy memo turned off in GameState.** The gated endpoint is flipped to require the bound memo too (`requireBoundMemo = true`). Any cached frontend still sending the legacy memo will see `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` and need to refresh.
+- **Phase 3 — Legacy memo turned off in GameState.** The gated endpoint is flipped to require the bound memo too (`verifyIncomingPayment` then checks the memo of every `#MainerTopUp`, not only when `payer` is null; the payer check stays). Any cached frontend still sending the legacy memo will see `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` and need to refresh.
 
 ## Scenarios
 
@@ -224,6 +236,8 @@ The change rolls out in three phases:
 | 5 | Front-run: attacker redeems a third-party's block to a different mAIner | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> doesn't bind to target mAIner <ADDRESS>"))` | same | same |
 | 6 | Missing or invalid memo on ungated endpoint | `topUpCyclesForAnyMainerAgent` | `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <ADDRESS>"))` | same | same |
 | 7 | Anonymous caller | either | `Err(Unauthorized)` | same | same |
+| 8 | Payment pulled by a spender | either | `Err(Other("Payment was not a direct transfer"))` | same | same |
+| 9 | Payment from an account other than the caller's main account | `topUpCyclesForMainerAgent` | `Err(Other("Payment was not sent from the main account of the payer"))` | same | same |
 
 ## Testing
 
@@ -356,7 +370,7 @@ This validates the migration window: the **old** frontend (or a cached copy of i
 
 1. Reproduce a session running the old frontend.
 2. Log in as the owner; top up one of your mAIners through the UI.
-3. **Expected (Phase 1 & Phase 2):** redeem succeeds; the resulting ledger block carries the legacy 1-byte memo `[0xAD]`. GameState's `D.print` log shows `verifyIncomingPayment - #MainerTopUp legacy memo accepted (Phase 1 dual-accept)`.
+3. **Expected (Phase 1 & Phase 2):** redeem succeeds; the resulting ledger block carries the legacy 1-byte memo `[0xAD]`.
 4. **Expected (Phase 3, after the legacy switch is flipped):** the redeem fails with `Err(Other("Memo of payment block <BLOCK> is missing or invalid for target mAIner <OWN_MAINER>"))`. The user must hard-refresh to pick up the new frontend.
 
 ### Scenario 3 — `topup-tester` tops up someone else's mAIner (ungated, gift)

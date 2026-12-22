@@ -64,6 +64,23 @@ persistent actor class GameStateCanister() = this {
         return #Ok({ flag = PAUSE_PROTOCOL });
     };
 
+    // While false, the marketplace takes no new listings, reservations or purchases. Cancelling still works.
+    var MARKETPLACE_OPEN : Bool = false;
+    transient let MARKETPLACE_CLOSED_MESSAGE : Text = "The marketplace is currently closed";
+
+    public shared (msg) func setMarketplaceOpenAdmin(open : Bool) : async Types.AuthRecordResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        MARKETPLACE_OPEN := open;
+        let authRecord = { auth = "You set MARKETPLACE_OPEN to " # debug_show(MARKETPLACE_OPEN) };
+        return #Ok(authRecord);
+    };
+
+    public query func getMarketplaceOpenFlag() : async Types.FlagResult {
+        return #Ok({ flag = MARKETPLACE_OPEN });
+    };
+
     // Receive cycles from other protocol canisters
     var cyclesTransactionsStorage : List.List<Types.CyclesTransaction> = List.nil<Types.CyclesTransaction>();
     
@@ -4628,7 +4645,23 @@ persistent actor class GameStateCanister() = this {
     var redeemedTransactionBlocksStorageStable : [(Nat, Types.RedeemedTransactionBlock)] = [];
     transient var redeemedTransactionBlocksStorage : HashMap.HashMap<Nat, Types.RedeemedTransactionBlock> = HashMap.HashMap(0, Nat.equal, Hash.hash);
 
+    // Ledger blocks of marketplace purchases: they paid for a mAIner, so they can't be redeemed for anything else.
+    // checkPayer refuses these blocks too, and it alone covers the purchases from before this storage existed.
+    // Kept apart from redeemedTransactionBlocksStorage: a new RedeemedForOptions variant would break the Candid interface.
+    var marketplacePaymentBlocks : Trie.Trie<Nat, ()> = Trie.empty();
+
+    private func marketplacePaymentBlockKey(transactionBlock : Nat) : Trie.Key<Nat> {
+        { key = transactionBlock; hash = Hash.hash(transactionBlock) };
+    };
+
+    private func putMarketplacePaymentBlock(transactionBlock : Nat) {
+        marketplacePaymentBlocks := Trie.put(marketplacePaymentBlocks, marketplacePaymentBlockKey(transactionBlock), Nat.equal, ()).0;
+    };
+
     private func checkExistingTransactionBlock(transactionBlock : Nat64) : Bool {
+        if (Trie.find(marketplacePaymentBlocks, marketplacePaymentBlockKey(Nat64.toNat(transactionBlock)), Nat.equal) != null) {
+            return true;
+        };
         switch (redeemedTransactionBlocksStorage.get(Nat64.toNat(transactionBlock))) {
             case (null) {
                 return false;
@@ -5212,10 +5245,30 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
+    // A payment counts only for the account that sent it, and only when that account sent it itself
+    // (no spender). Returns the reason to refuse it. The verify functions throw it: an #Err lets a controller
+    // create a mAIner without the payment, and marks the block as redeemed.
+    private func checkPayer(paidFrom : Blob, isPulledBySpender : Bool, payer : ?Principal) : ?Text {
+        if (isPulledBySpender) {
+            return ?"Payment was not a direct transfer";
+        };
+        switch (payer) {
+            case (?principal) {
+                if (Blob.notEqual(paidFrom, Principal.toLedgerAccount(principal, null))) {
+                    return ?"Payment was not sent from the main account of the payer";
+                };
+            };
+            case (null) {};
+        };
+        return null;
+    };
+
     // Verify an incoming payment to the Protocol (e.g. for mAIner creation or top ups)
+    // payer: the principal whose main account must have paid. With null anyone may have paid a top-up,
+    // and the memo must name the target mAIner.
     private func verifyIncomingPayment(
         transactionEntry : Types.RedeemedTransactionBlock,
-        requireBoundMemo : Bool
+        payer : ?Principal
     ) : async Types.VerifyPaymentResult {
         // Retrieve transaction from Ledger
             // https://dashboard.internetcomputer.org/canister/ryjl3-tyaaa-aaaaa-aaaba-cai
@@ -5224,7 +5277,11 @@ persistent actor class GameStateCanister() = this {
             length : Nat64 = 1;
         };
         D.print("GameState: verifyIncomingPayment - getBlocksArgs: "# debug_show(getBlocksArgs));
-        let queryBlocksResponse : TokenLedger.QueryBlocksResponse = await ICP_LEDGER_ACTOR.query_blocks(getBlocksArgs);
+        let queryBlocksResponse : TokenLedger.QueryBlocksResponse = try {
+            await ICP_LEDGER_ACTOR.query_blocks(getBlocksArgs);
+        } catch (e) {
+            throw Error.reject("Couldn't read the payment from the ledger: " # Error.message(e));
+        };
         D.print("GameState: verifyIncomingPayment - queryBlocksResponse.blocks: "# debug_show(queryBlocksResponse.blocks));
         // Verify transaction exists
         if (queryBlocksResponse.blocks.size() < 1) {
@@ -5257,6 +5314,10 @@ persistent actor class GameStateCanister() = this {
                         if (Blob.notEqual(transferDetails.to, PROTOCOL_PRINCIPAL_BLOB)) {
                             return #Err(#Other("Transaction didn't go to Protocol's address")); 
                         };
+                        switch (checkPayer(transferDetails.from, transferDetails.spender != null, payer)) {
+                            case (?reason) { throw Error.reject(reason); };
+                            case (null) {};
+                        };
                         // Ensure that paid amount equals price
                         D.print("GameState: verifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
                         switch (transactionEntry.redeemedFor) {
@@ -5283,7 +5344,7 @@ persistent actor class GameStateCanister() = this {
                             };
                             case (#MainerTopUp(targetAddress)) {
                                 D.print("GameState: verifyIncomingPayment - #MainerTopUp targetAddress: " # targetAddress);
-                                if (requireBoundMemo) {
+                                if (payer == null) {
                                     let blockIdText = Nat64.toText(transactionEntry.paymentTransactionBlockId);
                                     let memoBlob = switch (retrievedTransaction.icrc1_memo) {
                                         case (?b) { b };
@@ -5301,11 +5362,6 @@ persistent actor class GameStateCanister() = this {
                                     if (not Principal.equal(memoTarget, expectedTarget)) {
                                         return #Err(#Other("Memo of payment block " # blockIdText # " doesn't bind to target mAIner " # targetAddress));
                                     };
-                                } else {
-                                    // PHASE 1: gated endpoint dual-accepts legacy memos. Log so we can
-                                    // monitor adoption of the new bound format and flip this branch to
-                                    // strict in Phase 2.
-                                    D.print("GameState: verifyIncomingPayment - #MainerTopUp legacy memo accepted (Phase 1 dual-accept)");
                                 };
                             };
                             case (_) { return #Err(#Other("Unsupported")); }
@@ -5334,7 +5390,11 @@ persistent actor class GameStateCanister() = this {
             length : Nat64 = 1;
         };
         D.print("GameState: whitelistVerifyIncomingPayment - getBlocksArgs: "# debug_show(getBlocksArgs));
-        let queryBlocksResponse : TokenLedger.QueryBlocksResponse = await ICP_LEDGER_ACTOR.query_blocks(getBlocksArgs);
+        let queryBlocksResponse : TokenLedger.QueryBlocksResponse = try {
+            await ICP_LEDGER_ACTOR.query_blocks(getBlocksArgs);
+        } catch (e) {
+            throw Error.reject("Couldn't read the payment from the ledger: " # Error.message(e));
+        };
         D.print("GameState: whitelistVerifyIncomingPayment - queryBlocksResponse.blocks: "# debug_show(queryBlocksResponse.blocks));
         // Verify transaction exists
         if (queryBlocksResponse.blocks.size() < 1) {
@@ -5366,6 +5426,10 @@ persistent actor class GameStateCanister() = this {
                         D.print("GameState: whitelistVerifyIncomingPayment - toLedgerAccount: "# debug_show(Principal.toLedgerAccount(Principal.fromActor(this), null)));
                         if (Blob.notEqual(transferDetails.to, PROTOCOL_PRINCIPAL_BLOB)) {
                             return #Err(#Other("Transaction didn't go to Protocol's address")); 
+                        };
+                        switch (checkPayer(transferDetails.from, transferDetails.spender != null, ?transactionEntry.redeemedBy)) {
+                            case (?reason) { throw Error.reject(reason); };
+                            case (null) {};
                         };
                         // Ensure that paid amount equals price
                         D.print("GameState: whitelistVerifyIncomingPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
@@ -5420,7 +5484,11 @@ persistent actor class GameStateCanister() = this {
         D.print("GameState: verifyIncomingFunnaiPayment - getBlocksArgs: "# debug_show(getBlocksArgs));
         D.print("GameState: verifyIncomingFunnaiPayment - TOKEN_LEDGER_CANISTER_ID: "# debug_show(TOKEN_LEDGER_CANISTER_ID));
         let TokenLedger_Actor : TokenLedger.TOKEN_LEDGER = actor (TOKEN_LEDGER_CANISTER_ID);
-        let getTransactionsResponse : TokenLedger.GetTransactionsResponse = await TokenLedger_Actor.get_transactions(getBlocksArgs);
+        let getTransactionsResponse : TokenLedger.GetTransactionsResponse = try {
+            await TokenLedger_Actor.get_transactions(getBlocksArgs);
+        } catch (e) {
+            throw Error.reject("Couldn't read the payment from the ledger: " # Error.message(e));
+        };
         D.print("GameState: verifyIncomingFunnaiPayment - getTransactionsResponse: ");
         D.print("GameState: verifyIncomingFunnaiPayment - getTransactionsResponse.transactions: "# debug_show(getTransactionsResponse.transactions));
         // Verify transaction exists
@@ -5441,6 +5509,11 @@ persistent actor class GameStateCanister() = this {
                 D.print("GameState: verifyIncomingFunnaiPayment - burnOperation: "# debug_show(burnOperation));
                 D.print("GameState: verifyIncomingFunnaiPayment - burnOperation.from: "# debug_show(burnOperation.from));
                 D.print("GameState: verifyIncomingFunnaiPayment - transactionEntry.redeemedFor: "# debug_show(transactionEntry.redeemedFor));
+                let paidFrom : Blob = Principal.toLedgerAccount(burnOperation.from.owner, burnOperation.from.subaccount);
+                switch (checkPayer(paidFrom, burnOperation.spender != null, ?transactionEntry.redeemedBy)) {
+                    case (?reason) { throw Error.reject(reason); };
+                    case (null) {};
+                };
                 switch (transactionEntry.redeemedFor) {
                     case (#MainerTopUp(_)) {
                         D.print("GameState: verifyIncomingFunnaiPayment - #MainerTopUp ");
@@ -5550,10 +5623,11 @@ persistent actor class GameStateCanister() = this {
                 };
                 D.print("GameState: createUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
 
-                // requireBoundMemo = false: #MainerCreation has no target canister yet at payment time,
-                // so the binding doesn't apply. The check inside verifyIncomingPayment is gated on
-                // #MainerTopUp anyway.
-                let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                let verificationResponse : Types.VerifyPaymentResult = try {
+                    await verifyIncomingPayment(transactionEntryToVerify, ?msg.caller);
+                } catch (e) {
+                    return #Err(#Other("Payment verification failed: " # Error.message(e)));
+                };
                 D.print("GameState: createUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
                 switch (verificationResponse) {
                     case (#Ok(verificationResult)) {
@@ -5802,7 +5876,11 @@ persistent actor class GameStateCanister() = this {
                 };
                 D.print("GameState: whitelistCreateUserMainerAgent - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
 
-                let verificationResponse = await whitelistVerifyIncomingPayment(transactionEntryToVerify);
+                let verificationResponse : Types.VerifyPaymentResult = try {
+                    await whitelistVerifyIncomingPayment(transactionEntryToVerify);
+                } catch (e) {
+                    return #Err(#Other("Payment verification failed: " # Error.message(e)));
+                };
                 D.print("GameState: whitelistCreateUserMainerAgent - verificationResponse: "# debug_show(verificationResponse));
                 switch (verificationResponse) {
                     case (#Ok(verificationResult)) {
@@ -7279,7 +7357,7 @@ persistent actor class GameStateCanister() = this {
                             caller = msg.caller;
                             paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                             mainerEntry = userMainerEntry;
-                            requireBoundMemo = false; // PHASE 1: dual-accept legacy memos. Flip to true in Phase 2.
+                            payer = ?msg.caller;
                         })) {
                             case (#Ok(result)) { return #Ok(result.mainerEntry); };
                             case (#Err(err)) { return #Err(err); };
@@ -7333,7 +7411,7 @@ persistent actor class GameStateCanister() = this {
                     caller = msg.caller;
                     paymentTransactionBlockId = mainerTopUpInfo.paymentTransactionBlockId;
                     mainerEntry;
-                    requireBoundMemo = true;
+                    payer = null; // anyone may have paid: the memo names the mAIner
                 })) {
                     case (#Ok(result)) {
                         return #Ok({
@@ -7367,7 +7445,11 @@ persistent actor class GameStateCanister() = this {
             amount : Nat = amountPaid; // to be updated
         };
         D.print("GameState: processTopUpCyclesForMainer - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-        let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, input.requireBoundMemo);
+        let verificationResponse : Types.VerifyPaymentResult = try {
+            await verifyIncomingPayment(transactionEntryToVerify, input.payer);
+        } catch (e) {
+            return #Err(#Other("Payment verification failed: " # Error.message(e)));
+        };
         D.print("GameState: processTopUpCyclesForMainer - verificationResponse: "# debug_show(verificationResponse));
         switch (verificationResponse) {
             case (#Ok(verificationResult)) {
@@ -7544,10 +7626,12 @@ persistent actor class GameStateCanister() = this {
                             amount : Nat = amountPaid; // to be updated
                         };
                         D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - transactionEntryToVerify: "# debug_show(transactionEntryToVerify));
-                        // requireBoundMemo = false: admin recovery path. The controller is manually
-                        // completing a top-up (e.g. one stuck due to a legacy memo), so don't block
-                        // on the memo binding here.
-                        let verificationResponse = await verifyIncomingPayment(transactionEntryToVerify, false);
+                        // The owner paid, not the admin who completes the top-up
+                        let verificationResponse : Types.VerifyPaymentResult = try {
+                            await verifyIncomingPayment(transactionEntryToVerify, ?userMainerEntry.ownedBy);
+                        } catch (e) {
+                            return #Err(#Other("Payment verification failed: " # Error.message(e)));
+                        };
                         D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - verificationResponse: "# debug_show(verificationResponse));
                         switch (verificationResponse) {
                             case (#Ok(verificationResult)) {
@@ -7724,7 +7808,11 @@ persistent actor class GameStateCanister() = this {
                             redeemedFor : Types.RedeemedForOptions = redeemedFor;
                             amount : Nat = amountPaid; // to be updated
                         };
-                        let verificationResponse = await verifyIncomingFunnaiPayment(transactionEntryToVerify);
+                        let verificationResponse : Types.VerifyPaymentResult = try {
+                            await verifyIncomingFunnaiPayment(transactionEntryToVerify);
+                        } catch (e) {
+                            return #Err(#Other("Payment verification failed: " # Error.message(e)));
+                        };
                         D.print("GameState: topUpCyclesForMainerAgentWithFunnai - verificationResponse: "# debug_show(verificationResponse));
                         switch (verificationResponse) {
                             case (#Ok(verificationResult)) {
@@ -8717,6 +8805,9 @@ persistent actor class GameStateCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return [?#Err(#Unauthorized)];
         };
+        if (not MARKETPLACE_OPEN) {
+            return [?#Err(#GenericError({ error_code = 3; message = MARKETPLACE_CLOSED_MESSAGE }))];
+        };
         if (args.size() != 1) {
             return [?#Err(#Unauthorized)];
         };
@@ -8985,6 +9076,9 @@ persistent actor class GameStateCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return [?#Err(#Unauthorized)];
         };
+        if (not MARKETPLACE_OPEN) {
+            return [?#Err(#GenericError({ error_code = 3; message = MARKETPLACE_CLOSED_MESSAGE }))];
+        };
         if (args.size() != 1) {
             return [?#Err(#Unauthorized)];
         };
@@ -9044,7 +9138,11 @@ persistent actor class GameStateCanister() = this {
                                                     spender_subaccount = null;
                                                 };
                                                 
-                                                let icpTransferResult : TokenLedger.Result_3 = await ICP_LEDGER_ACTOR.icrc2_transfer_from(transferFromArgs);
+                                                let icpTransferResult : TokenLedger.Result_3 = try {
+                                                    await ICP_LEDGER_ACTOR.icrc2_transfer_from(transferFromArgs);
+                                                } catch (e) {
+                                                    return [?#Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed: " # Error.message(e) }))];
+                                                };
                                                 D.print("GameState: icrc37_transfer_from - icpTransferResult: "# debug_show(icpTransferResult));
                                                 
                                                 switch (icpTransferResult) {
@@ -9053,6 +9151,7 @@ persistent actor class GameStateCanister() = this {
                                                         return [?#Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed" }))];
                                                     };
                                                     case (#Ok(icpBlockIndex)) {
+                                                        putMarketplacePaymentBlock(icpBlockIndex);
                                                         D.print("GameState: icrc37_transfer_from - ICP transferred successfully, block: "# debug_show(icpBlockIndex));
                                                         // Transfer mAIner ownership
                                                         let buyerPrincipal : Principal = msg.caller;
@@ -9686,6 +9785,9 @@ persistent actor class GameStateCanister() = this {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
+        if (not MARKETPLACE_OPEN) {
+            return #Err(#Other(MARKETPLACE_CLOSED_MESSAGE));
+        };
         D.print("GameState: reserveMarketplaceListedMainer - called by: "# debug_show(msg.caller));
         D.print("GameState: reserveMarketplaceListedMainer - reservationInput: "# debug_show(reservationInput));
         // Verify user doesn't have a reservation yet
@@ -9790,7 +9892,7 @@ persistent actor class GameStateCanister() = this {
     // Cycles for dApps: a dApp pays ICP with buyCycles and GameState sends it cycles, from its own
     // balance first, as for mAIner top-ups. The ICP is pulled into CYCLES_SALES_SUBACCOUNT and every
     // transfer out of it goes straight to the CMC, the treasury or the team. Nothing may land in the
-    // default account: the mAIner payment endpoints accept any block paid to it.
+    // default account: that one is for the mAIner payments.
 
     transient let CYCLES_LEDGER_ACTOR = Types.CyclesLedger_Actor;
     transient let CYCLES_SALES_SUBACCOUNT : Blob = Blob.fromArray(Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 { if (i == 0) { 0xAE } else { 0 } }));
