@@ -9246,7 +9246,7 @@ persistent actor class GameStateCanister() = this {
             };
             case (#Unknown(error)) {
                 recordMarketplaceFailure(reservation, buyer, "Unknown if the buyer paid, check the ledger: " # error);
-                return #Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed: " # error }));
+                return #Err(#GenericError({ error_code = 5; message = "The ICP ledger did not confirm the payment. Your ICP may have been taken: check your balance before you try again. The case is recorded for the funnAI team" }));
             };
         };
         putMarketplacePaymentBlock(paymentBlock);
