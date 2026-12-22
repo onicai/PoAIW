@@ -150,7 +150,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       ICP_CLI_GITHUB_TOKEN: ${{ github.token }} # icp-cli downloads the local network from GitHub
       ICP_CLI_VERSION: "1.8.0"
-      UPGRADE_FROM: release-23 # the last release without the marketplace switch
+      UPGRADE_FROM: release-24 # the GameState release on prd
       WASM_DIR: ${{ github.workspace }}/wasms
     steps:
       - name: checkout
