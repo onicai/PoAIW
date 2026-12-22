@@ -10559,6 +10559,245 @@ persistent actor class GameStateCanister() = this {
         return #Ok({ auth = "You set the cycles top-up limits to " # debug_show(limits) });
     };
 
+// Automatic top-ups of the protocol canisters from GameState's cycles balance
+    // Only the cycles field is declared: the full canister_status_result no longer decodes now
+    // that log_visibility has an allowed_viewers variant
+    transient let IC0_STATUS : actor {
+        canister_status : shared { canister_id : Principal } -> async { cycles : Nat };
+    } = actor ("aaaaa-aa");
+
+    transient let MAX_AUTO_TOPUP_CYCLES : Nat = 5 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_THRESHOLD_CYCLES : Nat = 25 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_TARGETS : Nat = 50;
+    transient let MIN_AUTO_TOPUP_INTERVAL_SECONDS : Nat = 600;
+    transient let AUTO_TOPUP_LOG_SIZE : Nat = 200;
+
+    var autoTopupTargets : [Types.AutoTopupTarget] = [];
+    var autoTopupIntervalSeconds : Nat = 6 * 60 * 60;
+    var autoTopupLog : [Types.AutoTopupRecord] = [];
+    var autoTopupLastRunAt : Nat64 = 0;
+    transient let AUTO_TOPUP_STALE_RUN_NS : Nat = 60 * 60 * 1_000_000_000;
+    transient var autoTopupRunning : Bool = false;
+    transient var autoTopupRunId : Nat = 0;
+    transient var autoTopupRunStartedNs : Nat = 0;
+    transient var autoTopupTimerId : ?Timer.TimerId = null;
+
+    // Cycles still to deliver to buyCycles buyers, from GameState's balance or minted at the CMC
+    private func cyclesOwedToBuyers() : Nat {
+        var owed = 0;
+        for ((_, sale) in Trie.iter(cyclesSales)) {
+            if (not sale.delivered) {
+                owed += sale.cyclesOwed;
+            };
+        };
+        owed;
+    };
+
+    private func stopAutoTopupTimer() {
+        switch (autoTopupTimerId) {
+            case (?id) { Timer.cancelTimer(id); autoTopupTimerId := null };
+            case (null) {};
+        };
+    };
+
+    private func startAutoTopupTimer<system>() {
+        stopAutoTopupTimer();
+        autoTopupTimerId := ?Timer.recurringTimer<system>(#seconds(autoTopupIntervalSeconds), autoTopupTick);
+    };
+
+    private func autoTopupTick() : async () {
+        try {
+            ignore await* runAutoTopup();
+        } catch (e) {
+            D.print("GameState: autoTopupTick - failed: " # Error.message(e));
+        };
+    };
+
+    private func autoTopupOne(target : Types.AutoTopupTarget, runId : Nat) : async* Types.AutoTopupRecord {
+        let record : Types.AutoTopupRecord = {
+            canisterId = target.canisterId;
+            name = target.name;
+            checkedAt = Nat64.fromNat(Int.abs(Time.now()));
+            balanceCycles = null;
+            sentCycles = 0;
+            error = null;
+        };
+        let balance = try {
+            (await IC0_STATUS.canister_status({ canister_id = target.canisterId })).cycles;
+        } catch (e) {
+            return { record with error = ?("Reading the balance failed: " # Error.message(e)) };
+        };
+        if (balance >= target.thresholdCycles) {
+            return { record with balanceCycles = ?balance };
+        };
+        if (autoTopupRunId != runId) {
+            return { record with balanceCycles = ?balance; error = ?"A newer run took over" };
+        };
+        if (Cycles.balance() < PROTOCOL_CYCLES_BALANCE_BUFFER + cyclesOwedToBuyers() + target.topupCycles) {
+            return { record with balanceCycles = ?balance; error = ?"GameState's balance is below its buffer plus the cycles owed to buyers plus the top-up" };
+        };
+        try {
+            Cycles.add<system>(target.topupCycles);
+            await IC0.deposit_cycles({ canister_id = target.canisterId });
+            return { record with balanceCycles = ?balance; sentCycles = target.topupCycles };
+        } catch (e) {
+            return { record with balanceCycles = ?balance; error = ?("Depositing the cycles failed: " # Error.message(e)) };
+        };
+    };
+
+    // Returns a record for every target; the log keeps only top-ups and errors.
+    // A run that has waited an hour on a call that never returns no longer blocks the next run.
+    private func runAutoTopup() : async* ?[Types.AutoTopupRecord] {
+        if (autoTopupRunning and nowNs() < autoTopupRunStartedNs + AUTO_TOPUP_STALE_RUN_NS) {
+            return null;
+        };
+        autoTopupRunId += 1;
+        let runId = autoTopupRunId;
+        autoTopupRunning := true;
+        autoTopupRunStartedNs := nowNs();
+        let records = Buffer.Buffer<Types.AutoTopupRecord>(autoTopupTargets.size());
+        try {
+            label targets for (target in autoTopupTargets.vals()) {
+                if (autoTopupRunId != runId) {
+                    break targets;
+                };
+                let record = await* autoTopupOne(target, runId);
+                records.add(record);
+                if (record.sentCycles > 0 or record.error != null) {
+                    D.print("GameState: runAutoTopup - " # debug_show(record));
+                    let log = Array.append<Types.AutoTopupRecord>([record], autoTopupLog);
+                    autoTopupLog := Array.subArray<Types.AutoTopupRecord>(log, 0, Nat.min(log.size(), AUTO_TOPUP_LOG_SIZE));
+                };
+            };
+            if (autoTopupRunId == runId) {
+                autoTopupLastRunAt := Nat64.fromNat(Int.abs(Time.now()));
+            };
+        } catch (e) {
+            D.print("GameState: runAutoTopup - failed: " # Error.message(e));
+        } finally {
+            if (autoTopupRunId == runId) {
+                autoTopupRunning := false;
+            };
+        };
+        return ?Buffer.toArray(records);
+    };
+
+    public shared (msg) func setAutoTopupTargetAdmin(target : Types.AutoTopupTarget) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (target.thresholdCycles == 0 or target.thresholdCycles > MAX_AUTO_TOPUP_THRESHOLD_CYCLES or target.topupCycles == 0 or target.topupCycles > MAX_AUTO_TOPUP_CYCLES) {
+            return #Err(#Other("Need 0 < thresholdCycles <= " # Nat.toText(MAX_AUTO_TOPUP_THRESHOLD_CYCLES) # " and 0 < topupCycles <= " # Nat.toText(MAX_AUTO_TOPUP_CYCLES)));
+        };
+        // The protocol treats cycles sent straight to a mAIner as an unofficial top-up and burns most of them.
+        // The ShareService is in the same registry, and is a valid target.
+        switch (getMainerAgentCanister(Principal.toText(target.canisterId))) {
+            case (?{ canisterType = #MainerAgent(#ShareService) }) {};
+            case (?_) { return #Err(#Other("A mAIner can't be an auto top-up target")); };
+            case (null) {};
+        };
+        let others = Array.filter<Types.AutoTopupTarget>(autoTopupTargets, func(t) { t.canisterId != target.canisterId });
+        if (others.size() == autoTopupTargets.size() and autoTopupTargets.size() >= MAX_AUTO_TOPUP_TARGETS) {
+            return #Err(#Other("There are already " # Nat.toText(MAX_AUTO_TOPUP_TARGETS) # " auto top-up targets"));
+        };
+        let action = if (others.size() == autoTopupTargets.size()) { "added" } else { "updated" };
+        autoTopupTargets := Array.append<Types.AutoTopupTarget>(others, [target]);
+        return #Ok({ auth = "You " # action # " auto top-up target " # Principal.toText(target.canisterId) });
+    };
+
+    public shared (msg) func removeAutoTopupTargetAdmin(canisterId : Principal) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let others = Array.filter<Types.AutoTopupTarget>(autoTopupTargets, func(t) { t.canisterId != canisterId });
+        if (others.size() == autoTopupTargets.size()) {
+            return #Err(#InvalidId);
+        };
+        autoTopupTargets := others;
+        return #Ok({ auth = "You removed auto top-up target " # Principal.toText(canisterId) });
+    };
+
+    // A running timer takes the new interval at once
+    public shared (msg) func setAutoTopupIntervalAdmin(intervalSeconds : Nat) : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (intervalSeconds < MIN_AUTO_TOPUP_INTERVAL_SECONDS) {
+            return #Err(#Other("Need intervalSeconds >= " # Nat.toText(MIN_AUTO_TOPUP_INTERVAL_SECONDS)));
+        };
+        autoTopupIntervalSeconds := intervalSeconds;
+        if (autoTopupTimerId != null) {
+            startAutoTopupTimer<system>();
+        };
+        return #Ok({ auth = "You set the auto top-up interval to " # Nat.toText(intervalSeconds) # " seconds" });
+    };
+
+    // The timer does not survive an upgrade: start it again after every GameState upgrade
+    public shared (msg) func startAutoTopupTimerAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        startAutoTopupTimer<system>();
+        return #Ok({ auth = "You started the auto top-up timer, every " # Nat.toText(autoTopupIntervalSeconds) # " seconds" });
+    };
+
+    public shared (msg) func stopAutoTopupTimerAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        stopAutoTopupTimer();
+        return #Ok({ auth = "You stopped the auto top-up timer" });
+    };
+
+    public shared (msg) func runAutoTopupAdmin() : async Types.AutoTopupRunResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        try {
+            switch (await* runAutoTopup()) {
+                case (null) { return #Err(#Other("An auto top-up run is already in progress")); };
+                case (?records) { return #Ok(records); };
+            };
+        } catch (e) {
+            return #Err(#Other(Error.message(e)));
+        };
+    };
+
+    public query (msg) func getAutoTopupAdmin() : async Types.AutoTopupStatusResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok({
+            timerActive = autoTopupTimerId != null;
+            intervalSeconds = autoTopupIntervalSeconds;
+            running = autoTopupRunning;
+            lastRunAt = autoTopupLastRunAt;
+            targets = autoTopupTargets;
+            log = autoTopupLog;
+        });
+    };
+
 // Upgrade Hooks (TODO - Implementation: upgrade Motoko to use enhanced orthogonal persistence)
     system func preupgrade() {
         challengerCanistersStorageStable := Iter.toArray(challengerCanistersStorage.entries());
