@@ -15,6 +15,7 @@ VERIFY_NETWORK ?= prd
 help:
 	@echo "Makefile targets:"
 	@echo "  smoketest          - Start dfx, deploy canister, and run smoke tests"
+	@echo "  test-payments      - Start an icp-cli network and test the payments (see test_payments/test_payments.py)"
 	@echo "  build-wasm         - builds wasm using dfx and prints wasm-hash"
 	@echo "  docker-build-base  - builds the Docker base image with dfx, mops"
 	@echo "  docker-build-wasm  - builds wasm using Docker (reproducible build)"
@@ -34,6 +35,17 @@ smoketest:
 		--mode install $(CANISTER_NAME)
 	pytest -vv --exitfirst test/test_game_state_canister.py
 	dfx stop
+
+# The network gives ICP and cycles only to the identities that exist when it starts
+.PHONY: test-payments
+test-payments:
+	cd test_payments && \
+	for name in pay-admin pay-seller pay-buyer pay-stranger; do \
+		icp identity principal --identity $$name >/dev/null 2>&1 || icp identity new $$name --storage plaintext >/dev/null; \
+	done && \
+	trap 'icp network stop' EXIT && \
+	icp network start -d && \
+	pytest -vv test_payments.py
 
 ###########################################################################
 # Local builds

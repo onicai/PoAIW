@@ -141,10 +141,58 @@ jobs:
         working-directory: src/${{ matrix.canister }}/out
         run: sha256sum -c "$RUNNER_TEMP/release-files.sha256"
 
+  # The payments need a real ICP ledger, which the dfx network of the smoke tests does not have
+  gamestate-payments:
+    needs: reproducible-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ICP_CLI_GITHUB_TOKEN: ${{ github.token }} # icp-cli downloads the local network from GitHub
+      ICP_CLI_VERSION: "1.8.0"
+      UPGRADE_FROM: release-23 # the last release without the marketplace switch
+      WASM_DIR: ${{ github.workspace }}/wasms
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: download the wasms that this run built
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: wasms
+
+      - name: download the released GameState and the ICRC-1 ledger
+        run: |
+          set -euo pipefail
+          gh release download "$UPGRADE_FROM" --dir wasms/released --pattern 'game_state_canister.*'
+          curl -fsSL -o wasms/icrc1_ledger.wasm.gz "$(jq -er .canisters.funnAI_ledger_canister.wasm src/TokenLedger/dfx.json)"
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: install icp-cli and pytest
+        run: |
+          set -euo pipefail
+          npm install -g "@icp-sdk/icp-cli@$ICP_CLI_VERSION"
+          pip install pytest
+
+      - name: test the payments and the marketplace switch
+        working-directory: src/GameState
+        run: make test-payments
+
   # A pushed release-N tag starts this workflow too: path filters do not apply to tags.
   release:
     if: startsWith(github.ref, 'refs/tags/release-')
-    needs: reproducible-build
+    needs: [reproducible-build, gamestate-payments]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

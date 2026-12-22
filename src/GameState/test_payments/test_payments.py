@@ -1,0 +1,390 @@
+"""Test the payment checks and the marketplace switch of GameState against a real ICP ledger
+
+The smoke tests in ../test run on a dfx network without an ICP ledger, so they can't make a payment.
+This suite runs on an icp-cli local network, which has the ICP ledger, the CMC and the cycles ledger.
+It installs the GameState of the last release first and upgrades it to the new build, as on prd.
+
+`make test-payments` runs it. It needs in $WASM_DIR:
+  game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm: the new build
+  released/game_state_canister.wasm and .did: the release to upgrade from
+  icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
+"""
+
+import base64
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+HERE = Path(__file__).parent
+WASM_DIR = Path(os.environ["WASM_DIR"]).resolve()
+ICP_LEDGER = "ryjl3-tyaaa-aaaaa-aaaba-cai"
+ICP = 100_000_000
+FEE = 10_000
+PRICE = 2 * ICP
+SUBACCOUNT = "opt vec {" + "0:nat8;" * 31 + "7:nat8}"
+MEMO_WEBSITE = "opt vec {173:nat8}"
+
+ADMIN, SELLER, BUYER, STRANGER = "pay-admin", "pay-seller", "pay-buyer", "pay-stranger"
+
+ALREADY_REDEEMED = "Already redeemd"
+NOT_DIRECT = "Payment must be sent by the payer with icrc1_transfer or transfer, not pulled with icrc2_transfer_from"
+NOT_PAYER = "Payment was not sent from the main account of the payer"
+CLOSED = "The marketplace is currently closed"
+
+
+def icp(*args: str) -> str:
+    result = subprocess.run(["icp", *args], cwd=HERE, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"icp {' '.join(args)}\n{result.stdout}\n{result.stderr}"
+    return result.stdout.strip()
+
+
+def call(canister: str, method: str, argument: str = "()", identity: str = ADMIN, query: bool = False) -> str:
+    """Call a canister. The answer has single spaces, no underscores in its numbers and no escaped apostrophes."""
+    options = ["--query"] if query else []
+    out = icp("canister", "call", canister, method, argument, "-e", "local", "--identity", identity, "-o", "candid", *options)
+    return re.sub(r"(?<=\d)_(?=\d)", "", re.sub(r"\s+", " ", out)).replace("\\'", "'")
+
+
+def ok(answer: str) -> str:
+    assert "Ok" in answer and "Err" not in answer, answer
+    return answer
+
+
+def ok_nat(answer: str) -> int:
+    match = re.search(r"Ok = (\d+)", ok(answer))
+    assert match, answer
+    return int(match.group(1))
+
+
+def refused(answer: str, reason: str) -> None:
+    assert "Err" in answer and reason in answer, answer
+
+
+def account(principal: str, subaccount: str = "null") -> str:
+    return f'record {{ owner = principal "{principal}"; subaccount = {subaccount} }}'
+
+
+def text_memo(text: str) -> str:
+    return f'opt blob "{text}"'
+
+
+def principal_bytes(canister: str) -> bytes:
+    raw = canister.replace("-", "").upper()
+    return base64.b32decode(raw + "=" * (-len(raw) % 8))[4:]
+
+
+def bound_memo(mainer: str) -> str:
+    return "opt vec {" + ";".join(f"{b}:nat8" for b in b"\xad" + principal_bytes(mainer)) + "}"
+
+
+def text_hash(text: str) -> int:
+    """Text.hash of mo:base"""
+    x = 5381
+    for char in text:
+        x = (x * 33 + ord(char)) % 2**32
+    return x
+
+
+def balance(principal: str) -> int:
+    return int(re.search(r"\d+", call(ICP_LEDGER, "icrc1_balance_of", f"({account(principal)})", query=True)).group())
+
+
+def next_block() -> int:
+    answer = call(ICP_LEDGER, "query_blocks", "(record { start = 0 : nat64; length = 0 : nat64 })", query=True)
+    return int(re.search(r"chain_length = (\d+)", answer).group(1))
+
+
+def transfer(to: str, amount: int, identity: str, memo: str = MEMO_WEBSITE, subaccount: str = "null", ledger: str = ICP_LEDGER) -> int:
+    return ok_nat(call(ledger, "icrc1_transfer", f"(record {{ to = {to}; amount = {amount} : nat; fee = null; memo = {memo}; from_subaccount = {subaccount}; created_at_time = null }})", identity))
+
+
+def approve(spender: str, amount: int, identity: str, ledger: str = ICP_LEDGER) -> None:
+    ok(call(ledger, "icrc2_approve", f"(record {{ spender = {account(spender)}; amount = {amount} : nat; fee = null; memo = null; from_subaccount = null; created_at_time = null; expected_allowance = null; expires_at = null }})", identity))
+
+
+def pull(owner: str, to: str, amount: int, spender: str, memo: str, ledger: str = ICP_LEDGER) -> int:
+    return ok_nat(call(ledger, "icrc2_transfer_from", f"(record {{ from = {account(owner)}; to = {to}; amount = {amount} : nat; fee = null; memo = {memo}; spender_subaccount = null; created_at_time = null }})", spender))
+
+
+def manage(*args: str) -> str:
+    return icp("canister", *args, "-e", "local", "--identity", ADMIN)
+
+
+def create_canister(cycles: str) -> str:
+    return manage("create", "--detached", "-q", "--cycles", cycles).split()[-1]
+
+
+def install(canister: str, wasm: str, *options: str) -> None:
+    manage("install", canister, "--wasm", str(WASM_DIR / wasm), "-y", *options)
+
+
+def upgrade(net: SimpleNamespace) -> None:
+    manage("stop", net.game_state)
+    install(net.game_state, "game_state_canister.wasm", "--mode", "upgrade", "--wasm-memory-persistence", "keep")
+    manage("start", net.game_state)
+
+
+CONFIG = 'record { mainerAgentCanisterType = variant { ShareAgent }; selectedLLM = null; cyclesForMainer = 0 : nat; subnetCtrl = ""; subnetLlm = "" }'
+
+
+def mainer_fields(address: str, owner: str, timestamp: int, status: str = "Running") -> str:
+    return (
+        f'address = "{address}"; subnet = ""; canisterType = variant {{ MainerAgent = variant {{ ShareAgent }} }}; '
+        f'creationTimestamp = {timestamp} : nat64; createdBy = principal "{owner}"; ownedBy = principal "{owner}"; '
+        f"status = variant {{ {status} }}; mainerConfig = {CONFIG}"
+    )
+
+
+def save_state(net: SimpleNamespace) -> dict:
+    """Every query of the released interface without arguments. The order in a list may differ."""
+    did = (WASM_DIR / "released/game_state_canister.did").read_text()
+    methods = re.findall(r"^\s*(\w+)\s*:\s*\(\s*\)\s*->\s*\([^()]*\)\s*query;", did, re.M)
+    assert len(methods) > 50, methods
+    with ThreadPoolExecutor(8) as pool:
+        answers = pool.map(lambda m: call(net.game_state, m, query=True), methods)
+    return {m: sorted(a.split()) for m, a in zip(methods, answers)}
+
+
+@pytest.fixture(scope="module")
+def net() -> SimpleNamespace:
+    """The released GameState with mAIners, a listing and a reservation, upgraded to the new build"""
+    ids = {name: icp("identity", "principal", "--identity", name) for name in (ADMIN, SELLER, BUYER, STRANGER)}
+    n = SimpleNamespace(ids=ids, game_state=create_canister("60t"))
+    install(n.game_state, "released/game_state_canister.wasm", "--mode", "install")
+
+    # Only a registered mAInerCreator may add a mAIner that a user owns, and an entry can't be removed. So an
+    # identity is registered too. GameState buys through the first entry of its HashMap, by hash: the real
+    # mAInerCreator must come first (an even hash) and the registrar second (an odd one).
+    registrar, registrar_principal = next(r for r in map(registrar_identity, range(100)) if text_hash(r[1]) % 2 == 1)
+    n.creator = create_canister("5t")
+    while text_hash(n.creator) % 2 == 1:
+        n.creator = create_canister("5t")
+    install(n.creator, "mainer_creator_canister.wasm", "--mode", "install")
+    ok(call(n.creator, "setMasterCanisterId", f'("{n.game_state}")'))
+    for address in (n.creator, registrar_principal):
+        ok(call(n.game_state, "addOfficialCanister", f'(record {{ address = "{address}"; subnet = ""; canisterType = variant {{ MainerCreator }} }})'))
+
+    n.mainers = {}
+    for i, (name, owner) in enumerate([("sold", SELLER), ("sellers", SELLER), ("buyers", BUYER)]):
+        address = create_canister("3t")
+        install(address, "mainer_canister.wasm", "--mode", "install")
+        ok(call(address, "setGameStateCanisterId", f'("{n.game_state}")'))
+        manage("settings", "update", address, "--add-controller", n.creator, "-f")
+        ok(call(address, "assignAdminRole", f'(record {{ "principal" = "{ids[owner]}"; role = variant {{ AdminQuery }}; note = "mAIner owner" }})'))
+        n.mainers[name] = SimpleNamespace(address=address, timestamp=i + 1)
+        ok(call(n.game_state, "addMainerAgentCanister", f"(record {{ {mainer_fields(address, ids[owner], i + 1)} }})", registrar))
+
+    ok(call(n.game_state, "setProtocolCyclesBalanceBuffer", "(0 : nat)"))
+    ok(call(n.game_state, "setIcpForShareAgentAdmin", "(1 : nat64)"))
+    ok(call(n.game_state, "setIcpForWhitelistShareAgentAdmin", "(1 : nat64)"))
+    ok(call(n.game_state, "setLimitForCreatingMainerAdmin", "(record { mainerType = variant { ShareAgent }; newLimit = 100 : nat })"))
+    ok(call(n.game_state, "togglePauseWhitelistMainerCreationFlagAdmin"))
+    ok(call(n.game_state, "togglePauseCyclesTopupAdmin"))
+    ok(call(n.game_state, "togglePauseProtocolFlagAdmin"))
+    assert "flag = false" in call(n.game_state, "getPauseProtocolFlag", query=True)
+
+    n.account = account(n.game_state)
+    n.redeemed_before_upgrade = transfer(n.account, ICP // 10, BUYER)
+    ok(top_up(n, "buyers", BUYER, n.redeemed_before_upgrade))
+    ok(list_mainer(n, "sold"))
+    ok(reserve(n, "sold"))
+
+    before = save_state(n)
+    upgrade(n)
+    after = save_state(n)
+    n.state_changes = {m: (before[m], after[m]) for m in before if before[m] != after[m]}
+    return n
+
+
+def registrar_identity(i: int) -> tuple[str, str]:
+    """The name and principal of a test identity, created when it does not exist yet"""
+    name = f"pay-registrar-{i}"
+    if name not in icp("identity", "list").split():
+        icp("identity", "new", name, "--storage", "plaintext")
+    return name, icp("identity", "principal", "--identity", name)
+
+
+def top_up(net: SimpleNamespace, mainer: str, identity: str, block: int, method: str = "topUpCyclesForMainerAgent", owner: str = "") -> str:
+    m = net.mainers[mainer]
+    fields = mainer_fields(m.address, net.ids[owner or identity], m.timestamp)
+    return call(net.game_state, method, f"(record {{ paymentTransactionBlockId = {block} : nat64; mainerAgent = record {{ {fields} }} }})", identity)
+
+
+def top_up_any(net: SimpleNamespace, mainer: str, identity: str, block: int) -> str:
+    return call(net.game_state, "topUpCyclesForAnyMainerAgent", f'(record {{ paymentTransactionBlockId = {block} : nat64; mainerAgentAddress = "{net.mainers[mainer].address}" }})', identity)
+
+
+def create_mainer(net: SimpleNamespace, identity: str, block: int) -> str:
+    return call(net.game_state, "createUserMainerAgent", f"(record {{ paymentTransactionBlockId = {block} : nat64; owner = null; mainerConfig = {CONFIG} }})", identity)
+
+
+def list_mainer(net: SimpleNamespace, mainer: str) -> str:
+    return call(
+        net.game_state,
+        "icrc37_approve_tokens",
+        f"(vec {{ record {{ token_id = {PRICE} : nat; approval_info = record {{ spender = {net.account}; from_subaccount = null; expires_at = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }} }})",
+        SELLER,
+    )
+
+
+def cancel_listing(net: SimpleNamespace, mainer: str) -> str:
+    return call(net.game_state, "icrc37_revoke_token_approvals", f"(vec {{ record {{ token_id = {PRICE} : nat; spender = null; from_subaccount = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }})", SELLER)
+
+
+def reserve(net: SimpleNamespace, mainer: str) -> str:
+    return call(net.game_state, "reserveMarketplaceListedMainer", f'(record {{ address = "{net.mainers[mainer].address}" }})', BUYER)
+
+
+def cancel_reservation(net: SimpleNamespace, mainer: str) -> str:
+    return call(net.game_state, "cancelMarketplaceReservation", f'(record {{ address = "{net.mainers[mainer].address}" }})', BUYER)
+
+
+def purchase(net: SimpleNamespace, mainer: str) -> str:
+    return call(net.game_state, "icrc37_transfer_from", f"(vec {{ record {{ token_id = {PRICE} : nat; from = {account(net.ids[SELLER])}; to = {account(net.ids[BUYER])}; spender_subaccount = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }})", BUYER)
+
+
+def test__upgrade_keeps_the_state(net: SimpleNamespace) -> None:
+    assert not net.state_changes
+    refused(top_up(net, "buyers", BUYER, net.redeemed_before_upgrade), ALREADY_REDEEMED)
+
+
+# The marketplace switch
+
+
+def test__marketplace_closed_after_the_upgrade(net: SimpleNamespace) -> None:
+    """Nothing new is accepted and no ICP is taken; cancelling works."""
+    assert "flag = false" in ok(call(net.game_state, "getMarketplaceOpenFlag", identity=STRANGER, query=True))
+    approve(net.game_state, PRICE + FEE, BUYER)
+    before = balance(net.ids[BUYER])
+    refused(purchase(net, "sold"), CLOSED)
+    assert balance(net.ids[BUYER]) == before
+    refused(list_mainer(net, "sellers"), CLOSED)
+    ok(cancel_reservation(net, "sold"))
+    refused(reserve(net, "sold"), CLOSED)
+    ok(cancel_listing(net, "sold"))
+
+
+def test__only_a_controller_sets_the_switch(net: SimpleNamespace) -> None:
+    for identity in (SELLER, "anonymous"):
+        refused(call(net.game_state, "setMarketplaceOpenAdmin", "(true)", identity), "Unauthorized")
+    assert "flag = false" in call(net.game_state, "getMarketplaceOpenFlag", query=True)
+
+
+def test__marketplace_open_and_the_purchase_block(net: SimpleNamespace) -> None:
+    """A purchase works when open. Its payment can't be redeemed for anything else, also after an upgrade."""
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(true)"))
+    ok(list_mainer(net, "sold"))
+    ok(reserve(net, "sold"))
+    approve(net.game_state, PRICE + FEE, BUYER)
+    block = next_block()
+    seller_before = balance(net.ids[SELLER])
+    ok(purchase(net, "sold"))
+    assert balance(net.ids[SELLER]) > seller_before
+    answer = call(net.game_state, "getMainerAgentCanistersForUser", identity=BUYER, query=True)
+    assert net.mainers["sold"].address in answer
+
+    upgrade(net)
+    assert "flag = true" in ok(call(net.game_state, "getMarketplaceOpenFlag", query=True))
+    refused(top_up(net, "sold", BUYER, block), ALREADY_REDEEMED)
+    refused(top_up_any(net, "sold", BUYER, block), ALREADY_REDEEMED)
+    refused(create_mainer(net, BUYER, block), ALREADY_REDEEMED)
+
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
+    refused(list_mainer(net, "sellers"), CLOSED)
+
+
+# The payment checks
+
+
+def test__owner_top_up(net: SimpleNamespace) -> None:
+    block = transfer(net.account, ICP // 10, BUYER)
+    refused(top_up(net, "sellers", SELLER, block), NOT_PAYER)
+    ok(top_up(net, "buyers", BUYER, block))
+    refused(top_up(net, "buyers", BUYER, block), ALREADY_REDEEMED)
+
+
+def test__payment_from_a_subaccount(net: SimpleNamespace) -> None:
+    transfer(account(net.ids[BUYER], SUBACCOUNT), ICP, BUYER, memo="null")
+    block = transfer(net.account, ICP // 10, BUYER, subaccount=SUBACCOUNT)
+    refused(top_up(net, "buyers", BUYER, block), NOT_PAYER)
+
+
+def test__payment_pulled_by_a_spender(net: SimpleNamespace) -> None:
+    approve(net.ids[STRANGER], 10 * ICP, BUYER)
+    block = pull(net.ids[BUYER], net.account, 2 * ICP, STRANGER, bound_memo(net.mainers["buyers"].address))
+    refused(top_up(net, "buyers", BUYER, block), NOT_DIRECT)
+    refused(top_up_any(net, "buyers", BUYER, block), NOT_DIRECT)
+    refused(create_mainer(net, BUYER, block), "Payment verification failed")
+
+
+def test__third_party_top_up(net: SimpleNamespace) -> None:
+    """Paid by one principal and redeemed by another, as funnAI's scripts/official_topup.sh does"""
+    block = transfer(net.account, ICP // 10, STRANGER, memo=bound_memo(net.mainers["buyers"].address))
+    refused(top_up_any(net, "sellers", SELLER, block), "doesn't bind to target mAIner")
+    assert "cyclesAdded" in ok(top_up_any(net, "buyers", SELLER, block))
+    refused(top_up_any(net, "buyers", SELLER, block), ALREADY_REDEEMED)
+    block = transfer(net.account, ICP // 10, STRANGER)
+    refused(top_up_any(net, "buyers", STRANGER, block), "is missing or invalid")
+
+
+def test__create_mainer(net: SimpleNamespace) -> None:
+    block = transfer(net.account, ICP, BUYER)
+    for identity in (SELLER, ADMIN):
+        refused(create_mainer(net, identity, block), NOT_PAYER)
+    assert "Paid" in ok(create_mainer(net, BUYER, block))
+    refused(create_mainer(net, BUYER, block), ALREADY_REDEEMED)
+
+
+def test__whitelist_create_mainer(net: SimpleNamespace) -> None:
+    unlocked = ok(call(net.game_state, "unlockUserMainerAgent", f'(record {{ paymentTransactionBlockId = 0 : nat64; owner = opt principal "{net.ids[BUYER]}"; mainerConfig = {CONFIG} }})'))
+    fields = mainer_fields("", net.ids[BUYER], int(re.search(r"creationTimestamp = (\d+)", unlocked).group(1)), "Unlocked")
+
+    def create(block: int) -> str:
+        return call(net.game_state, "whitelistCreateUserMainerAgent", f"(record {{ paymentTransactionBlockId = {block} : nat64; owner = null; {fields} }})", BUYER)
+
+    refused(create(transfer(net.account, ICP, STRANGER)), "Payment verification failed")
+    refused(create(pull(net.ids[BUYER], net.account, ICP, STRANGER, "null")), "Payment verification failed")
+    assert "Paid" in ok(create(transfer(net.account, ICP, BUYER)))
+
+
+def test__admin_completes_a_top_up(net: SimpleNamespace) -> None:
+    """The owner must have paid, not the admin."""
+    method = "completeTopUpCyclesForMainerAgentAdmin"
+    refused(top_up(net, "buyers", ADMIN, transfer(net.account, ICP // 10, STRANGER), method, BUYER), "Payment verification failed")
+    ok(top_up(net, "buyers", ADMIN, transfer(net.account, ICP // 10, BUYER), method, BUYER))
+
+
+def test__buy_cycles(net: SimpleNamespace) -> None:
+    """Dapps such as Play the Chain let GameState pull their ICP. That still works, and pays for the cycles only."""
+    recipient = f'variant {{ Canister = principal "{net.creator}" }}'
+    ok(call(net.game_state, "addCyclesRecipientAdmin", f'(record {{ recipient = {recipient}; name = "test" }})'))
+    approve(net.game_state, ICP // 10 + FEE, BUYER)
+    answer = ok(call(net.game_state, "buyCycles", f"(record {{ recipient = {recipient}; amountE8s = {ICP // 10} : nat; fromSubaccount = null }})", BUYER))
+    block = int(re.search(r"paymentTransactionBlockId = (\d+)", answer).group(1))
+    refused(top_up(net, "buyers", BUYER, block), "Transaction didn't go to Protocol's address")
+
+
+def test__funnai_top_up(net: SimpleNamespace) -> None:
+    """A FUNNAI top-up is a burn, so a transfer to GameState, the minting account."""
+    ledger = create_canister("5t")
+    init = (
+        f'(variant {{ Init = record {{ decimals = opt (8 : nat8); token_symbol = "FUNNAI"; token_name = "FUNNAI"; transfer_fee = 1 : nat; metadata = vec {{}}; '
+        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {net.account}; "
+        f"initial_balances = vec {{ record {{ {account(net.ids[BUYER])}; {100 * ICP} : nat }}; record {{ {account(net.ids[SELLER])}; {100 * ICP} : nat }} }}; "
+        f'archive_options = record {{ num_blocks_to_archive = 1000 : nat64; trigger_threshold = 2000 : nat64; controller_id = principal "{net.game_state}" }} }} }})'
+    )
+    install(ledger, "icrc1_ledger.wasm.gz", "--mode", "install", "--args", init)
+    ok(call(net.game_state, "setTokenLedgerCanisterId", f'("{ledger}")'))
+    ok(call(net.game_state, "setCyclesBalanceThresholdFunnaiTopups", "(0 : nat)"))
+    ok(call(net.game_state, "setFunnaiCyclesPrice", "(100_000_000_000 : nat)"))
+    method = "topUpCyclesForMainerAgentWithFunnai"
+
+    refused(top_up(net, "buyers", BUYER, transfer(net.account, ICP, SELLER, ledger=ledger), method), "Payment verification failed")
+    approve(net.ids[STRANGER], 10 * ICP, BUYER, ledger)
+    refused(top_up(net, "buyers", BUYER, pull(net.ids[BUYER], net.account, ICP, STRANGER, "null", ledger), method), "Payment verification failed")
+    ok(top_up(net, "buyers", BUYER, transfer(net.account, ICP, BUYER, ledger=ledger), method))
