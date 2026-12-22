@@ -10566,8 +10566,8 @@ persistent actor class GameStateCanister() = this {
         canister_status : shared { canister_id : Principal } -> async { cycles : Nat };
     } = actor ("aaaaa-aa");
 
-    transient let MAX_AUTO_TOPUP_CYCLES : Nat = 50 * Constants.CYCLES_TRILLION;
-    transient let MAX_AUTO_TOPUP_THRESHOLD_CYCLES : Nat = 1_000 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_CYCLES : Nat = 5 * Constants.CYCLES_TRILLION;
+    transient let MAX_AUTO_TOPUP_THRESHOLD_CYCLES : Nat = 25 * Constants.CYCLES_TRILLION;
     transient let MAX_AUTO_TOPUP_TARGETS : Nat = 50;
     transient let MIN_AUTO_TOPUP_INTERVAL_SECONDS : Nat = 600;
     transient let AUTO_TOPUP_LOG_SIZE : Nat = 200;

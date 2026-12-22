@@ -3016,9 +3016,9 @@ def test__auto_topup_anonymous(network: str, identity_anonymous: dict, method: s
 
 
 def test__setAutoTopupTargetAdmin_limits(network: str) -> None:
-    """A target needs a threshold of at most 1,000 T, and a top-up between 1 cycle and 50 T."""
+    """A target needs a threshold of at most 25 T, and a top-up between 1 cycle and 5 T."""
     skip_unless_local(network)
-    for threshold, topup in [("0", "1"), ("1_000_000_000_000_001", "1"), ("1", "0"), ("1", "50_000_000_000_001")]:
+    for threshold, topup in [("0", "1"), ("25_000_000_000_001", "1"), ("1", "0"), ("1", "5_000_000_000_001")]:
         assert "Need 0 < thresholdCycles" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, threshold, topup), network)
 
 
@@ -3063,7 +3063,7 @@ def test__runAutoTopupAdmin_tops_up(network: str) -> None:
     skip_unless_local(network)
     game_state = call("getCanisterPrincipal", "()", network)[2:-2]
     dfx_update_settings("--add-controller", game_state)
-    call("setAutoTopupTargetAdmin", auto_topup_target(game_state, "1_000_000_000_000_000", "1_000_000_000"), network)
+    call("setAutoTopupTargetAdmin", auto_topup_target(game_state, "25_000_000_000_000", "1_000_000_000"), network)
     try:
         assert "variant { Ok" in call("setProtocolCyclesBalanceBuffer", "(1_000_000_000 : nat)", network)
         response = call("runAutoTopupAdmin", "()", network)
