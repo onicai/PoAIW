@@ -3006,7 +3006,9 @@ def dfx_update_settings(*args: str) -> None:
     [
         ("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, "1", "1")),
         ("removeAutoTopupTargetAdmin", f'(principal "{NOT_A_LOCAL_CANISTER}")'),
-        ("setAutoTopupScheduleAdmin", "(record { enabled = false; intervalSeconds = 21_600 : nat })"),
+        ("setAutoTopupIntervalAdmin", "(21_600 : nat)"),
+        ("startAutoTopupTimerAdmin", "()"),
+        ("stopAutoTopupTimerAdmin", "()"),
         ("runAutoTopupAdmin", "()"),
         ("getAutoTopupAdmin", "()"),
     ],
@@ -3023,14 +3025,20 @@ def test__setAutoTopupTargetAdmin_limits(network: str) -> None:
         assert "Need 0 < thresholdCycles" in call("setAutoTopupTargetAdmin", auto_topup_target(NOT_A_LOCAL_CANISTER, threshold, topup), network)
 
 
-def test__setAutoTopupScheduleAdmin(network: str) -> None:
-    """The interval is at least 10 minutes; enabling and disabling shows in the status."""
+def test__autoTopupTimer(network: str) -> None:
+    """The interval is at least 10 minutes; the timer starts and stops by hand."""
     skip_unless_local(network)
-    assert "Need intervalSeconds >= 600" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 599 : nat })", network)
-    assert "variant { Ok" in call("setAutoTopupScheduleAdmin", "(record { enabled = true; intervalSeconds = 600 : nat })", network)
-    assert "enabled = true" in call("getAutoTopupAdmin", "()", network)
-    assert "variant { Ok" in call("setAutoTopupScheduleAdmin", "(record { enabled = false; intervalSeconds = 21_600 : nat })", network)
-    assert "enabled = false" in call("getAutoTopupAdmin", "()", network)
+    assert "Need intervalSeconds >= 600" in call("setAutoTopupIntervalAdmin", "(599 : nat)", network)
+    assert "variant { Ok" in call("setAutoTopupIntervalAdmin", "(600 : nat)", network)
+    assert "timerActive = false" in call("getAutoTopupAdmin", "()", network)
+    try:
+        assert "variant { Ok" in call("startAutoTopupTimerAdmin", "()", network)
+        response = call("getAutoTopupAdmin", "()", network)
+        assert "timerActive = true" in response and "intervalSeconds = 600" in response
+    finally:
+        assert "variant { Ok" in call("stopAutoTopupTimerAdmin", "()", network)
+        call("setAutoTopupIntervalAdmin", "(21_600 : nat)", network)
+    assert "timerActive = false" in call("getAutoTopupAdmin", "()", network)
 
 
 def test__autoTopupTarget_list(network: str) -> None:

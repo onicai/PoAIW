@@ -683,11 +683,6 @@ module Types {
         topupCycles : Nat;
     };
 
-    public type AutoTopupSchedule = {
-        enabled : Bool;
-        intervalSeconds : Nat;
-    };
-
     public type AutoTopupRecord = {
         canisterId : Principal;
         name : Text;
@@ -698,8 +693,9 @@ module Types {
     };
 
     public type AutoTopupStatus = {
-        schedule : AutoTopupSchedule;
-        running : Bool;
+        timerActive : Bool;
+        intervalSeconds : Nat;
+        running : Bool; // a run is in progress
         lastRunAt : Nat64;
         targets : [AutoTopupTarget];
         log : [AutoTopupRecord]; // top-ups and errors, newest first

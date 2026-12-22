@@ -10573,7 +10573,7 @@ persistent actor class GameStateCanister() = this {
     transient let AUTO_TOPUP_LOG_SIZE : Nat = 200;
 
     var autoTopupTargets : [Types.AutoTopupTarget] = [];
-    var autoTopupSchedule : Types.AutoTopupSchedule = { enabled = false; intervalSeconds = 6 * 60 * 60 };
+    var autoTopupIntervalSeconds : Nat = 6 * 60 * 60;
     var autoTopupLog : [Types.AutoTopupRecord] = [];
     var autoTopupLastRunAt : Nat64 = 0;
     transient let AUTO_TOPUP_STALE_RUN_NS : Nat = 60 * 60 * 1_000_000_000;
@@ -10593,14 +10593,16 @@ persistent actor class GameStateCanister() = this {
         owed;
     };
 
-    private func restartAutoTopupTimer<system>() {
+    private func stopAutoTopupTimer() {
         switch (autoTopupTimerId) {
             case (?id) { Timer.cancelTimer(id); autoTopupTimerId := null };
             case (null) {};
         };
-        if (autoTopupSchedule.enabled) {
-            autoTopupTimerId := ?Timer.recurringTimer<system>(#seconds(autoTopupSchedule.intervalSeconds), autoTopupTick);
-        };
+    };
+
+    private func startAutoTopupTimer<system>() {
+        stopAutoTopupTimer();
+        autoTopupTimerId := ?Timer.recurringTimer<system>(#seconds(autoTopupIntervalSeconds), autoTopupTick);
     };
 
     private func autoTopupTick() : async () {
@@ -10718,19 +10720,45 @@ persistent actor class GameStateCanister() = this {
         return #Ok({ auth = "You removed auto top-up target " # Principal.toText(canisterId) });
     };
 
-    public shared (msg) func setAutoTopupScheduleAdmin(schedule : Types.AutoTopupSchedule) : async Types.AuthRecordResult {
+    // A running timer takes the new interval at once
+    public shared (msg) func setAutoTopupIntervalAdmin(intervalSeconds : Nat) : async Types.AuthRecordResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
         };
         if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        if (schedule.intervalSeconds < MIN_AUTO_TOPUP_INTERVAL_SECONDS) {
+        if (intervalSeconds < MIN_AUTO_TOPUP_INTERVAL_SECONDS) {
             return #Err(#Other("Need intervalSeconds >= " # Nat.toText(MIN_AUTO_TOPUP_INTERVAL_SECONDS)));
         };
-        autoTopupSchedule := schedule;
-        restartAutoTopupTimer<system>();
-        return #Ok({ auth = "You set the auto top-up schedule to " # debug_show(schedule) });
+        autoTopupIntervalSeconds := intervalSeconds;
+        if (autoTopupTimerId != null) {
+            startAutoTopupTimer<system>();
+        };
+        return #Ok({ auth = "You set the auto top-up interval to " # Nat.toText(intervalSeconds) # " seconds" });
+    };
+
+    // The timer does not survive an upgrade: start it again after every GameState upgrade
+    public shared (msg) func startAutoTopupTimerAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        startAutoTopupTimer<system>();
+        return #Ok({ auth = "You started the auto top-up timer, every " # Nat.toText(autoTopupIntervalSeconds) # " seconds" });
+    };
+
+    public shared (msg) func stopAutoTopupTimerAdmin() : async Types.AuthRecordResult {
+        if (Principal.isAnonymous(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        stopAutoTopupTimer();
+        return #Ok({ auth = "You stopped the auto top-up timer" });
     };
 
     public shared (msg) func runAutoTopupAdmin() : async Types.AutoTopupRunResult {
@@ -10758,7 +10786,8 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         return #Ok({
-            schedule = autoTopupSchedule;
+            timerActive = autoTopupTimerId != null;
+            intervalSeconds = autoTopupIntervalSeconds;
             running = autoTopupRunning;
             lastRunAt = autoTopupLastRunAt;
             targets = autoTopupTargets;
@@ -10840,6 +10869,5 @@ persistent actor class GameStateCanister() = this {
         marketplaceSalesHistoryStable := [];
         marketplaceMainerTransferFailuresStorage := HashMap.fromIter(Iter.fromArray(marketplaceMainerTransferFailuresStorageStable), marketplaceMainerTransferFailuresStorageStable.size(), Nat.equal, Hash.hash);
         marketplaceMainerTransferFailuresStorageStable := [];
-        restartAutoTopupTimer<system>();
     };
 };
