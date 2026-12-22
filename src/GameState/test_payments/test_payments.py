@@ -274,7 +274,9 @@ def assert_no_reservation(net: SimpleNamespace, mainer: str) -> None:
 
 
 def failures(net: SimpleNamespace) -> list[str]:
-    return re.findall(r'failureReason = "([^"]*)', ok(call(net.game_state, "getMainerTransferFailuresAdmin", query=True)))
+    answer = call(net.game_state, "getMainerTransferFailuresAdmin", query=True)
+    assert "Ok = vec" in answer, answer
+    return re.findall(r'failureReason = "([^"]*)', answer)
 
 
 def wait_until(condition: Callable[[], bool], seconds: int = 60) -> None:
