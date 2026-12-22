@@ -8853,6 +8853,9 @@ persistent actor class GameStateCanister() = this {
                                         switch (userMainerEntry.canisterType) {
                                             case (#MainerAgent(mainerAgentCanisterType)) {
                                                 // Check that mAIner is not reserved currently
+                                                if (isMarketplacePurchaseRunning(mainerAddress)) {
+                                                    return [?#Err(#GenericError({ error_code = 4; message = PURCHASE_RUNNING_MESSAGE }))];
+                                                };
                                                 switch (getMarketplaceReservedMainer(mainerAddress)) {
                                                     case (?canisterEntry) { return [?#Err(#Unauthorized)]; }; // The mAIner is currently reserved and thus in the process of being bought
                                                     case (null) {
@@ -9084,306 +9087,277 @@ persistent actor class GameStateCanister() = this {
         };
         let transferTokenArg : ICRC37.Service.TransferFromArg = args[0];
         D.print("GameState: icrc37_transfer_from - transferTokenArg: "# debug_show(transferTokenArg));
-        switch (transferTokenArg.memo) {
-            case (null) {
-                // No mAIner canister specified
-                D.print("GameState: icrc37_transfer_from - no mAIner specified by caller: "# debug_show(msg.caller));
-                return [?#Err(#Unauthorized)];
-            };
+        // The memo is the address of the mAIner
+        let mainerAddress : Text = switch (transferTokenArg.memo) {
+            case (null) { return [?#Err(#Unauthorized)]; };
             case (?transferMemo) {
-                let text = Text.decodeUtf8(transferMemo);
-                switch (text) {
-                    case (null) {
-                        // No mAIner canister specified
-                        D.print("GameState: icrc37_transfer_from - no mAIner address received from caller: "# debug_show(msg.caller));
-                        return [?#Err(#Unauthorized)];
-                    };
-                    case (?mainerAddress) {
-                        D.print("GameState: icrc37_transfer_from - mainerAddress: "# debug_show(mainerAddress));
-                        // Verify that caller has reserved the mAIner
-                        switch (getMarketplaceReservedMainerForUser(msg.caller)) {
-                            case (null) {
-                                D.print("GameState: icrc37_transfer_from - caller doesn't have a reservation: "# debug_show(msg.caller));
-                                return [?#Err(#Unauthorized)];
-                            };
-                            case (?userCanisterEntry) {
-                                if (userCanisterEntry.address != mainerAddress) {
-                                    D.print("GameState: icrc37_transfer_from - caller has a different reservation: "# debug_show(msg.caller) # debug_show(userCanisterEntry));
-                                    return [?#Err(#Unauthorized)];
-                                };
-                                switch (getMainerAgentCanister(mainerAddress)) {
-                                    case (null) {
-                                        D.print("GameState: icrc37_transfer_from - mAIner doesn't exist: "# debug_show(msg.caller) # debug_show(userCanisterEntry));
-                                        return [?#Err(#InvalidRecipient)];
-                                    };
-                                    case (?mainerEntry) {
-                                        D.print("GameState: icrc37_transfer_from - mainerEntry: "# debug_show(mainerEntry));
-                                        switch (getNextMainerCreatorCanisterEntry()) {
-                                            case (null) {
-                                                // This should never happen as it indicates there isn't any mAIner Creator canister registered here
-                                                D.print("GameState: icrc37_transfer_from - no mAIner Creator canister registered");
-                                                return [?#Err(#Unauthorized)];
-                                            };
-                                            case (?mainerCreatorEntry) {
-                                                // Retrieve approved ICP from buyer using icrc2_transfer_from
-                                                let priceE8s : Nat = userCanisterEntry.priceE8S;
-                                                let icpFee : Nat = 10_000; // 0.0001 ICP fee                                                
-                                                let transferFromArgs : TokenLedger.TransferFromArgs = {
-                                                    from = { owner = msg.caller; subaccount = null };
-                                                    to = { owner = Principal.fromActor(this); subaccount = null };
-                                                    amount = priceE8s;
-                                                    fee = ?icpFee;
-                                                    memo = null;
-                                                    created_at_time = null;
-                                                    spender_subaccount = null;
-                                                };
-                                                
-                                                let icpTransferResult : TokenLedger.Result_3 = try {
-                                                    await ICP_LEDGER_ACTOR.icrc2_transfer_from(transferFromArgs);
-                                                } catch (e) {
-                                                    return [?#Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed: " # Error.message(e) }))];
-                                                };
-                                                D.print("GameState: icrc37_transfer_from - icpTransferResult: "# debug_show(icpTransferResult));
-                                                
-                                                switch (icpTransferResult) {
-                                                    case (#Err(transferError)) {
-                                                        D.print("GameState: icrc37_transfer_from - ICP transfer failed: "# debug_show(transferError));
-                                                        return [?#Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed" }))];
-                                                    };
-                                                    case (#Ok(icpBlockIndex)) {
-                                                        putMarketplacePaymentBlock(icpBlockIndex);
-                                                        D.print("GameState: icrc37_transfer_from - ICP transferred successfully, block: "# debug_show(icpBlockIndex));
-                                                        // Transfer mAIner ownership
-                                                        let buyerPrincipal : Principal = msg.caller;
-                                                        let sellerPrincipal : Principal = mainerEntry.ownedBy;
-                                                        // Grant the buyer #AdminQuery on the mAIner canister via mAIner Creator.
-                                                        let creatorCanisterActor = actor(mainerCreatorEntry.address): Types.MainerCreator_Actor;
-                                                        let assignRoleInput : Types.AssignAdminRoleOnMainerCanisterInput = {
-                                                            mainerEntry : Types.OfficialMainerAgentCanister  = mainerEntry;
-                                                            principal : Text = Principal.toText(buyerPrincipal);
-                                                            role : Types.AdminRole = #AdminQuery;
-                                                            note : Text = "mAIner owner";
-                                                        };
-                                                        let assignRoleResult : Types.AdminRoleAssignmentResult = await creatorCanisterActor.assignAdminRoleOnMainerCanister(assignRoleInput);
-                                                        D.print("GameState: icrc37_transfer_from - assignRoleResult: "# debug_show(assignRoleResult));
-
-                                                        switch (assignRoleResult) {
-                                                            case (#Ok(assignAdminRoleRecord)) {
-                                                                D.print("GameState: icrc37_transfer_from - assignAdminRoleRecord: " # debug_show(assignAdminRoleRecord) );
-                                                                // Update mAIner entry 
-                                                                let newCanisterEntry : Types.OfficialMainerAgentCanister = {
-                                                                    address : Text = mainerEntry.address;
-                                                                    subnet : Text = mainerEntry.subnet;
-                                                                    canisterType: Types.ProtocolCanisterType = mainerEntry.canisterType;
-                                                                    creationTimestamp : Nat64 = mainerEntry.creationTimestamp;
-                                                                    createdBy : Principal = mainerEntry.createdBy;
-                                                                    ownedBy : Principal = buyerPrincipal; // only field updated: to new owner
-                                                                    status : Types.CanisterStatus = mainerEntry.status; 
-                                                                    mainerConfig : Types.MainerConfigurationInput = mainerEntry.mainerConfig;
-                                                                };
-                                                                let updateResult : Types.MainerAgentCanisterResult = putMainerAgentCanister(mainerAddress, newCanisterEntry);
-                                                                D.print("GameState: icrc37_transfer_from - updated mainerEntry: "# debug_show(newCanisterEntry));                              
-
-                                                                // Remove from seller
-                                                                let removeResult : Bool = removeUserMainerAgent(mainerEntry);
-                                                                D.print("GameState: icrc37_transfer_from - removed from seller: "# debug_show(removeResult));  
-
-                                                                // Add to buyer 
-                                                                let addResult : Bool = putUserMainerAgent(newCanisterEntry);
-                                                                D.print("GameState: icrc37_transfer_from - added to buyer: "# debug_show(addResult));  
-
-                                                                // Revoke the seller's #AdminQuery on the mAIner canister via mAIner Creator.
-                                                                //
-                                                                // Grant to the buyer happens before this revoke, so the mAIner is never
-                                                                // left with no authorised reader. A stale grant here would be a read-only
-                                                                // privacy leak, not a path to drain or seize the canister.
-                                                                let revokeRoleInput : Types.RevokeAdminRoleOnMainerCanisterInput = {
-                                                                    mainerEntry : Types.OfficialMainerAgentCanister  = mainerEntry;
-                                                                    principal : Text = Principal.toText(sellerPrincipal);
-                                                                };
-                                                                let revokeRoleResult : Types.TextResult = await creatorCanisterActor.revokeAdminRoleOnMainerCanister(revokeRoleInput);
-                                                                D.print("GameState: icrc37_transfer_from - revokeRoleResult: "# debug_show(revokeRoleResult));
-                                                                switch (revokeRoleResult) {
-                                                                    case (#Ok(revokeAdminRoleRecord)) {
-                                                                        // Record the sale for statistics
-                                                                        let sale : Types.MarketplaceSale = {
-                                                                            mainerAddress = mainerAddress;
-                                                                            seller = mainerEntry.ownedBy;
-                                                                            buyer = msg.caller;
-                                                                            priceE8S = userCanisterEntry.priceE8S;
-                                                                            saleTimestamp = Nat64.fromNat(Int.abs(Time.now()));
-                                                                        };
-                                                                        marketplaceSalesHistory.add(sale);
-                                                                        D.print("GameState: icrc37_transfer_from - sale record: "# debug_show(sale)); 
-
-                                                                        // Clean up reservation and cancel the timer
-                                                                        switch (marketplaceReservationTimers.get(mainerAddress)) {
-                                                                            case (?timerId) {
-                                                                                Timer.cancelTimer(timerId);
-                                                                                ignore marketplaceReservationTimers.remove(mainerAddress);
-                                                                            };
-                                                                            case (null) {};
-                                                                        };
-                                                                        ignore marketplaceReservedMainerAgentsStorage.remove(mainerAddress);
-                                                                        ignore userToMarketplaceReservedMainerStorage.remove(msg.caller);
-                                                                        D.print("GameState: icrc37_transfer_from - cleared reservation for mainerAddress: "# debug_show(mainerAddress)); 
-                                                                        // Should not be needed but remove from listings just in case
-                                                                        let removeListingResult = removeMarketplaceListedMainer(mainerAddress);
-                                                                        D.print("GameState: icrc37_transfer_from - called removeMarketplaceListedMainer to ensure the listing is already removed: "# debug_show(removeListingResult)); 
-
-                                                                        // Take protocol cut and send the rest to the seller
-                                                                        D.print("GameState: icrc37_transfer_from - protocolOperationFeesCut: "# debug_show(protocolOperationFeesCut));
-                                                                        let protocolFee : Nat = (priceE8s * protocolOperationFeesCut) / 100;
-                                                                        // Sanity check
-                                                                        if (protocolFee > priceE8s or icpFee > priceE8s or (protocolFee + icpFee) > priceE8s) {
-                                                                            // This should never happend
-                                                                            D.print("GameState: icrc37_transfer_from - numbers don't add up... priceE8s: " # debug_show(priceE8s) # ", protocolFee: " # debug_show(protocolFee) # ", icpFee: " # debug_show(icpFee));
-                                                                            // Store the failure for an admin to check
-                                                                            let failureEntry : Types.MainerTransferFailure = {
-                                                                                transactionId : Nat = getNextMainerMarketplaceTransactionId();
-                                                                                seller : Principal = sellerPrincipal;
-                                                                                buyer : Principal = buyerPrincipal;
-                                                                                mainerListing : Types.MainerMarketplaceListing = userCanisterEntry;
-                                                                                failureTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                                                                                failureReason : Text = "Error calculating seller's amount based on price";
-                                                                                resolvedTimestamp : ?Nat64 = null;
-                                                                                resolvedBy : ?Principal = null;
-                                                                                resolvedNote : ?Text = null;
-                                                                            };
-                                                                            let storedFailure = putMainerTransferFailure(failureEntry);
-                                                                            return [?#Err(#GenericError({ error_code = 2; message = "Error calculating seller's amount based on price" }))];
-                                                                        };
-                                                                        let sellerAmount : Nat = priceE8s - protocolFee - icpFee; // Deduct protocol fee and transfer fee
-                                                                        D.print("GameState: icrc37_transfer_from - priceE8s: " # debug_show(priceE8s) # ", protocolFee: " # debug_show(protocolFee) # ", sellerAmount: " # debug_show(sellerAmount));
-                                                                        // Transfer ICP to seller
-                                                                        let sellerTransferArg : TokenLedger.TransferArg = {
-                                                                            to = { owner = sellerPrincipal; subaccount = null };
-                                                                            fee = ?icpFee;
-                                                                            memo = null;
-                                                                            from_subaccount = null;
-                                                                            created_at_time = null;
-                                                                            amount = sellerAmount;
-                                                                        };
-                                                                        
-                                                                        let sellerTransferResult : TokenLedger.Result = await ICP_LEDGER_ACTOR.icrc1_transfer(sellerTransferArg);
-                                                                        D.print("GameState: icrc37_transfer_from - sellerTransferResult: "# debug_show(sellerTransferResult));
-                                                                        
-                                                                        switch (sellerTransferResult) {
-                                                                            case (#Err(sellerTransferError)) {
-                                                                                // Log the error but don't fail the sale - the ICP is already in GameState
-                                                                                D.print("GameState: icrc37_transfer_from - WARNING: Failed to send ICP to seller: "# debug_show(sellerTransferError));
-                                                                                // Admin can manually resolve this later
-                                                                                // Store the failure for an admin to check
-                                                                                let failureEntry : Types.MainerTransferFailure = {
-                                                                                    transactionId : Nat = getNextMainerMarketplaceTransactionId();
-                                                                                    seller : Principal = sellerPrincipal;
-                                                                                    buyer : Principal = buyerPrincipal;
-                                                                                    mainerListing : Types.MainerMarketplaceListing = userCanisterEntry;
-                                                                                    failureTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                                                                                    failureReason : Text = "Failed to send ICP to seller: "# debug_show(sellerTransferError);
-                                                                                    resolvedTimestamp : ?Nat64 = null;
-                                                                                    resolvedBy : ?Principal = null;
-                                                                                    resolvedNote : ?Text = null;
-                                                                                };
-                                                                                let storedFailure = putMainerTransferFailure(failureEntry);
-                                                                                return [?#Err(#GenericError({ error_code = 2; message = "Error sending ICP to seller" }))];
-                                                                            };
-                                                                            case (#Ok(sellerBlockIndex)) {
-                                                                                D.print("GameState: icrc37_transfer_from - ICP sent to seller, block: "# debug_show(sellerBlockIndex));
-                                                                            };
-                                                                        };
-
-                                                                        return [?#Ok(getNextMainerMarketplaceTransactionId())];
-                                                                    };
-                                                                    case (_) {
-                                                                        // Revoking the seller's #AdminQuery failed - store the failure for an admin to check.
-                                                                        // The sale itself stands: the buyer already owns the mAIner and holds the role.
-                                                                        // A lingering seller role is read-only, so this is a privacy leak to clean up,
-                                                                        // not a way for the seller to drain or seize the canister.
-                                                                        D.print("GameState: icrc37_transfer_from - revokeAdminRoleOnMainerCanister failed, storing the failure for admin to check");
-                                                                        let failureEntry : Types.MainerTransferFailure = {
-                                                                            transactionId : Nat = getNextMainerMarketplaceTransactionId();
-                                                                            seller : Principal = sellerPrincipal;
-                                                                            buyer : Principal = buyerPrincipal;
-                                                                            mainerListing : Types.MainerMarketplaceListing = userCanisterEntry;
-                                                                            failureTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                                                                            failureReason : Text = "revokeAdminRoleOnMainerCanister failed";
-                                                                            resolvedTimestamp : ?Nat64 = null;
-                                                                            resolvedBy : ?Principal = null;
-                                                                            resolvedNote : ?Text = null;
-                                                                        };
-                                                                        let storedFailure = putMainerTransferFailure(failureEntry);
-                                                                        return [?#Ok(getNextMainerMarketplaceTransactionId())];
-                                                                    };
-                                                                };                                                        
-                                                            };
-                                                            case (_) {
-                                                                // Granting the buyer #AdminQuery failed - try to return ICP to buyer.
-                                                                // Nothing has been transferred yet at this point, so refunding is correct.
-                                                                D.print("GameState: icrc37_transfer_from - assignAdminRoleOnMainerCanister failed, attempting to refund buyer");
-                                                                try {
-                                                                    let refundArg : TokenLedger.TransferArg = {
-                                                                        to = { owner = msg.caller; subaccount = null };
-                                                                        fee = ?icpFee;
-                                                                        memo = null;
-                                                                        from_subaccount = null;
-                                                                        created_at_time = null;
-                                                                        amount = priceE8s - icpFee; // Refund minus fee
-                                                                    };
-                                                                    let refundResult = await ICP_LEDGER_ACTOR.icrc1_transfer(refundArg);
-                                                                    switch (refundResult) {
-                                                                        case (#Ok(blockIndex)) {
-                                                                            return [?#Err(#GenericError({ error_code = 2; message = "Controller update failed, ICP refunded" }))];
-                                                                        };
-                                                                        case (#Err(err)) {
-                                                                            D.print("GameState: icrc37_transfer_from - refund to buyer failed, manual intervention required. Error from icrc1_transfer: "# debug_show(err));
-                                                                            // Store the failure for an admin to check
-                                                                            let failureEntry : Types.MainerTransferFailure = {
-                                                                                transactionId : Nat = getNextMainerMarketplaceTransactionId();
-                                                                                seller : Principal = sellerPrincipal;
-                                                                                buyer : Principal = buyerPrincipal;
-                                                                                mainerListing : Types.MainerMarketplaceListing = userCanisterEntry;
-                                                                                failureTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                                                                                failureReason : Text = "refund to buyer failed. Error from icrc1_transfer: "# debug_show(err);
-                                                                                resolvedTimestamp : ?Nat64 = null;
-                                                                                resolvedBy : ?Principal = null;
-                                                                                resolvedNote : ?Text = null;
-                                                                            };
-                                                                            let storedFailure = putMainerTransferFailure(failureEntry);
-                                                                            return [?#Err(#GenericError({ error_code = 2; message = "Controller update failed, error refunding ICP" }))];
-                                                                        };
-                                                                    };
-                                                                } catch (e) {
-                                                                    D.print("GameState: icrc37_transfer_from - refund to buyer failed, manual intervention required. Caught error: " # Error.message(e));
-                                                                    // Store the failure for an admin to check
-                                                                    let failureEntry : Types.MainerTransferFailure = {
-                                                                        transactionId : Nat = getNextMainerMarketplaceTransactionId();
-                                                                        seller : Principal = sellerPrincipal;
-                                                                        buyer : Principal = buyerPrincipal;
-                                                                        mainerListing : Types.MainerMarketplaceListing = userCanisterEntry;
-                                                                        failureTimestamp : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
-                                                                        failureReason : Text = "refund to buyer failed. Caught error: " # Error.message(e);
-                                                                        resolvedTimestamp : ?Nat64 = null;
-                                                                        resolvedBy : ?Principal = null;
-                                                                        resolvedNote : ?Text = null;
-                                                                    };
-                                                                    let storedFailure = putMainerTransferFailure(failureEntry);
-                                                                    return [?#Err(#GenericError({ error_code = 2; message = "Controller update failed, error refunding ICP" }))];
-                                                                };                                                                
-                                                            };
-                                                        };
-                                                    }; // Close #Ok(icpBlockIndex)
-                                                }; // Close icpTransferResult switch
-                                            };
-                                        };                                        
-                                    };
-                                };
-                            };
-                        };
-                    };
+                switch (Text.decodeUtf8(transferMemo)) {
+                    case (null) { return [?#Err(#Unauthorized)]; };
+                    case (?address) { address };
                 };
             };
         };
+        if (isMarketplacePurchaseRunning(mainerAddress)) {
+            return [?#Err(#GenericError({ error_code = 4; message = PURCHASE_RUNNING_MESSAGE }))];
+        };
+        let reservation : Types.MainerMarketplaceListing = switch (getMarketplaceReservedMainer(mainerAddress)) {
+            case (null) { return [?#Err(#Unauthorized)]; };
+            case (?entry) { entry };
+        };
+        if (reservation.reservedBy != ?msg.caller) {
+            D.print("GameState: icrc37_transfer_from - mAIner isn't reserved by the caller: "# debug_show(msg.caller) # debug_show(reservation));
+            return [?#Err(#Unauthorized)];
+        };
+        switch (getMainerAgentCanister(mainerAddress)) {
+            case (null) { return [?#Err(#InvalidRecipient)]; };
+            case (?mainerEntry) {
+                if (mainerEntry.ownedBy != reservation.listedBy) {
+                    D.print("GameState: icrc37_transfer_from - seller doesn't own the mAIner: "# debug_show(mainerEntry) # debug_show(reservation));
+                    return [?#Err(#Unauthorized)];
+                };
+            };
+        };
+        let mainerCreatorAddress : Text = switch (getNextMainerCreatorCanisterEntry()) {
+            case (null) {
+                D.print("GameState: icrc37_transfer_from - no mAIner Creator canister registered");
+                return [?#Err(#Unauthorized)];
+            };
+            case (?mainerCreatorEntry) { mainerCreatorEntry.address };
+        };
+        let protocolFee : Nat = (reservation.priceE8S * protocolOperationFeesCut) / 100;
+        if (protocolFee + ICP_LEDGER_FEE_E8S > reservation.priceE8S) {
+            return [?#Err(#GenericError({ error_code = 2; message = "Error calculating seller's amount based on price" }))];
+        };
+        let sellerAmountE8s : Nat = reservation.priceE8S - protocolFee - ICP_LEDGER_FEE_E8S;
+
+        var settled : Bool = false;
+        marketplacePurchasesRunning.put(mainerAddress, ());
+        try {
+            let result = await* purchaseReservedMainer(reservation, msg.caller, mainerCreatorAddress, sellerAmountE8s);
+            settled := true;
+            return [?result];
+        } catch (e) {
+            return [?#Err(#GenericError({ error_code = 2; message = "The purchase stopped halfway: " # Error.message(e) }))];
+        } finally {
+            // Also runs when the code after an await traps
+            if (not settled) {
+                recordMarketplaceFailure(reservation, msg.caller, "The purchase stopped halfway: check the ledger for the payment, a refund and the payout");
+            };
+            // Whatever the outcome, the reservation ends. An unsold mAIner is listed again.
+            ignore removeMarketplaceReservedMainer(mainerAddress);
+            marketplacePurchasesRunning.delete(mainerAddress);
+        };
+    };
+
+    // mAIners that are being bought right now. Until the purchase ends, nothing else may
+    // change their listing or reservation. Transient: a canister only stops for an upgrade once its calls have ended.
+    transient let marketplacePurchasesRunning : HashMap.HashMap<Text, ()> = HashMap.HashMap(0, Text.equal, Text.hash);
+    transient let PURCHASE_RUNNING_MESSAGE : Text = "This mAIner is being bought right now";
+
+    private func isMarketplacePurchaseRunning(mainerAddress : Text) : Bool {
+        marketplacePurchasesRunning.get(mainerAddress) != null;
+    };
+
+    private func recordMarketplaceFailure(reservation : Types.MainerMarketplaceListing, buyer : Principal, reason : Text) {
+        D.print("GameState: recordMarketplaceFailure - "# reason # " "# debug_show(reservation));
+        ignore putMainerTransferFailure({
+            transactionId = getNextMainerMarketplaceTransactionId();
+            seller = reservation.listedBy;
+            buyer;
+            mainerListing = reservation;
+            failureTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+            failureReason = reason;
+            resolvedTimestamp = null;
+            resolvedBy = null;
+            resolvedNote = null;
+        });
+    };
+
+    // Sends a transfer, and sends it once more when the ledger's answer is lost. The transfer needs a created_at_time
+    // and a unique memo: the ledger then refuses the second one as a duplicate if the first one went through.
+    // #Unknown: the ICP may have moved, so it must not be sent again without a look at the ledger.
+    private func transferOnce(send : () -> async* TokenLedger.Result_3) : async* { #Done : Nat; #Refused : Text; #Unknown : Text } {
+        var lost : Text = "";
+        for (_ in Iter.range(1, 2)) {
+            try {
+                switch (await* send()) {
+                    case (#Ok(blockIndex)) { return #Done(blockIndex); };
+                    case (#Err(#Duplicate({ duplicate_of }))) { return #Done(duplicate_of); };
+                    case (#Err(error)) {
+                        if (lost == "") { return #Refused(debug_show(error)); };
+                        return #Unknown(lost # debug_show(error));
+                    };
+                };
+            } catch (e) {
+                lost := lost # "no answer: " # Error.message(e) # "; ";
+            };
+        };
+        return #Unknown(lost);
+    };
+
+    // Pays ICP of a purchase out of the default account. Returns what an admin must know when that failed.
+    private func payFromMarketplace(to : Principal, amountE8s : Nat, purpose : Text, paymentBlock : Nat) : async* ?Text {
+        let memo : Text = purpose # " " # Nat.toText(paymentBlock);
+        let transferArg : TokenLedger.TransferArg = {
+            to = { owner = to; subaccount = null };
+            fee = ?ICP_LEDGER_FEE_E8S;
+            memo = ?Text.encodeUtf8(memo);
+            from_subaccount = null;
+            created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
+            amount = amountE8s;
+        };
+        let details : Text = Nat.toText(amountE8s) # " e8s to " # Principal.toText(to) # ", memo '" # memo # "': ";
+        try {
+            switch (await* transferOnce(func() : async* TokenLedger.Result_3 { await ICP_LEDGER_ACTOR.icrc1_transfer(transferArg) })) {
+                case (#Done(_)) { null };
+                case (#Refused(error)) { ?("Not sent: " # details # error) };
+                case (#Unknown(error)) { ?("Unknown if sent, check the ledger: " # details # error) };
+            };
+        } catch (e) {
+            ?("Unknown if sent, check the ledger: " # details # Error.message(e));
+        };
+    };
+
+    // The caller has checked the reservation and holds the mAIner in marketplacePurchasesRunning
+    private func purchaseReservedMainer(reservation : Types.MainerMarketplaceListing, buyer : Principal, mainerCreatorAddress : Text, sellerAmountE8s : Nat) : async* ICRC37.Service.TransferFromResult {
+        let mainerAddress : Text = reservation.address;
+        let seller : Principal = reservation.listedBy;
+        let priceE8s : Nat = reservation.priceE8S;
+
+        // Take the approved ICP from the buyer
+        let paymentArgs : TokenLedger.TransferFromArgs = {
+            from = { owner = buyer; subaccount = null };
+            to = { owner = Principal.fromActor(this); subaccount = null };
+            amount = priceE8s;
+            fee = ?ICP_LEDGER_FEE_E8S;
+            memo = ?Text.encodeUtf8(mainerAddress);
+            created_at_time = ?Nat64.fromNat(Int.abs(Time.now()));
+            spender_subaccount = null;
+        };
+        let payment = try {
+            await* transferOnce(func() : async* TokenLedger.Result_3 { await ICP_LEDGER_ACTOR.icrc2_transfer_from(paymentArgs) });
+        } catch (e) {
+            #Unknown(Error.message(e));
+        };
+        let paymentBlock : Nat = switch (payment) {
+            case (#Done(blockIndex)) { blockIndex };
+            case (#Refused(error)) {
+                return #Err(#GenericError({ error_code = 1; message = "ICP payment transfer failed: " # error }));
+            };
+            case (#Unknown(error)) {
+                recordMarketplaceFailure(reservation, buyer, "Unknown if the buyer paid, check the ledger: " # error);
+                return #Err(#GenericError({ error_code = 5; message = "The ICP ledger did not confirm the payment. Your ICP may have been taken: check your balance before you try again. The case is recorded for the funnAI team" }));
+            };
+        };
+        putMarketplacePaymentBlock(paymentBlock);
+
+        // Grant the buyer #AdminQuery on the mAIner canister via mAIner Creator
+        let creatorCanisterActor = actor (mainerCreatorAddress) : Types.MainerCreator_Actor;
+        let grantError : ?Text = switch (getMainerAgentCanister(mainerAddress)) {
+            case (null) { ?"mAIner not found" };
+            case (?mainerEntry) {
+                try {
+                    switch (await creatorCanisterActor.assignAdminRoleOnMainerCanister({ mainerEntry; principal = Principal.toText(buyer); role = #AdminQuery; note = "mAIner owner" })) {
+                        case (#Ok(_)) { null };
+                        case (#Err(error)) { ?debug_show(error) };
+                    };
+                } catch (e) {
+                    ?Error.message(e);
+                };
+            };
+        };
+        D.print("GameState: purchaseReservedMainer - grantError: "# debug_show(grantError));
+
+        // Read the entry again: an admin method may have changed it during the calls
+        let currentEntry : ?Types.OfficialMainerAgentCanister = getMainerAgentCanister(mainerAddress);
+        switch (grantError, currentEntry) {
+            case (null, ?mainerEntry) {
+                if (mainerEntry.ownedBy == seller) {
+                    return await* completeSale(reservation, mainerEntry, buyer, creatorCanisterActor, sellerAmountE8s, paymentBlock);
+                };
+            };
+            case (_) {};
+        };
+
+        // The mAIner was not transferred, so refund the buyer
+        let refundError : ?Text = try {
+            await* payFromMarketplace(buyer, priceE8s - ICP_LEDGER_FEE_E8S, "refund", paymentBlock);
+        } catch (e) {
+            ?Error.message(e);
+        };
+
+        let refundMessage : Text = switch (refundError) {
+            case (null) { "Controller update failed, ICP refunded" };
+            case (?error) {
+                recordMarketplaceFailure(reservation, buyer, "Refund to the buyer failed. " # error);
+                "Controller update failed, error refunding ICP";
+            };
+        };
+
+        // The role can be there even when the grant reported an error, if only its answer was lost
+        switch (currentEntry) {
+            case (?mainerEntry) {
+                if (mainerEntry.ownedBy != buyer) {
+                    let revokeError : ?Text = try { await* revokeMainerRole(creatorCanisterActor, mainerEntry, buyer) } catch (e) { ?Error.message(e) };
+                    switch (grantError, revokeError) {
+                        case (null, ?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed for the refunded buyer: " # error) };
+                        case (_) {};
+                    };
+                };
+            };
+            case (null) {};
+        };
+
+        return #Err(#GenericError({ error_code = 2; message = refundMessage }));
+    };
+
+    private func revokeMainerRole(creatorCanisterActor : Types.MainerCreator_Actor, mainerEntry : Types.OfficialMainerAgentCanister, user : Principal) : async* ?Text {
+        try {
+            switch (await creatorCanisterActor.revokeAdminRoleOnMainerCanister({ mainerEntry; principal = Principal.toText(user) })) {
+                case (#Ok(_)) { null };
+                case (#Err(error)) { ?debug_show(error) };
+            };
+        } catch (e) {
+            ?Error.message(e);
+        };
+    };
+
+    // From here on the sale stands: a step that fails is recorded for an admin and doesn't stop the next one
+    private func completeSale(reservation : Types.MainerMarketplaceListing, mainerEntry : Types.OfficialMainerAgentCanister, buyer : Principal, creatorCanisterActor : Types.MainerCreator_Actor, sellerAmountE8s : Nat, paymentBlock : Nat) : async* ICRC37.Service.TransferFromResult {
+        let seller : Principal = mainerEntry.ownedBy;
+        let newMainerEntry : Types.OfficialMainerAgentCanister = { mainerEntry with ownedBy = buyer };
+        ignore putMainerAgentCanister(mainerEntry.address, newMainerEntry);
+        ignore removeUserMainerAgent(mainerEntry);
+        ignore putUserMainerAgent(newMainerEntry);
+        marketplaceSalesHistory.add({
+            mainerAddress = mainerEntry.address;
+            seller;
+            buyer;
+            priceE8S = reservation.priceE8S;
+            saleTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+        });
+        ignore removeMarketplaceReservedMainer(mainerEntry.address);
+        // Should not be needed but remove from listings just in case
+        ignore removeMarketplaceListedMainer(mainerEntry.address);
+
+        // After the grant to the buyer, so the mAIner always has an authorised reader. A role that stays
+        // behind is read-only: a privacy leak to clean up, not a way to drain or seize the canister.
+        let revokeError : ?Text = try { await* revokeMainerRole(creatorCanisterActor, mainerEntry, seller) } catch (e) { ?Error.message(e) };
+        switch (revokeError) {
+            case (null) {};
+            case (?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed for the seller: " # error) };
+        };
+
+        let payoutError : ?Text = try {
+            await* payFromMarketplace(seller, sellerAmountE8s, "sale", paymentBlock);
+        } catch (e) {
+            ?Error.message(e);
+        };
+        switch (payoutError) {
+            case (null) {};
+            case (?error) { recordMarketplaceFailure(reservation, buyer, "Failed to send ICP to seller. " # error) };
+        };
+        return #Ok(getNextMainerMarketplaceTransactionId());
     };
 
     // Marketplace functionality to sell and buy mAIners
@@ -9536,8 +9510,11 @@ persistent actor class GameStateCanister() = this {
                         let timerId = Timer.setTimer<system>(
                             #seconds MARKETPLACE_RESERVATION_TIMEOUT_SECONDS,
                             func () : async () {
-                                // Timer expired - unreserve the mAIner and put it back as a listing
-                                ignore removeMarketplaceReservedMainer(entry.address);
+                                // Timer expired - unreserve the mAIner and put it back as a listing.
+                                // A running purchase ends the reservation itself.
+                                if (not isMarketplacePurchaseRunning(entry.address)) {
+                                    ignore removeMarketplaceReservedMainer(entry.address);
+                                };
                                 // Clean up timer reference
                                 ignore marketplaceReservationTimers.remove(entry.address);
                             }
@@ -9582,13 +9559,11 @@ persistent actor class GameStateCanister() = this {
                 };
                 
                 let removeResult = marketplaceReservedMainerAgentsStorage.remove(canisterAddress);
-                switch (canisterEntry.reservedBy) {
-                    case (null) {
-                        // This should not happen
+                // Every user entry for this mAIner, whoever holds it
+                for ((user, userEntry) in Iter.toArray(userToMarketplaceReservedMainerStorage.entries()).vals()) {
+                    if (userEntry.address == canisterAddress) {
+                        userToMarketplaceReservedMainerStorage.delete(user);
                     };
-                    case (?reservingUserPrincipal) {
-                        let removeResult2 = userToMarketplaceReservedMainerStorage.remove(reservingUserPrincipal);
-                    }; 
                 };
                 
                 // CRITICAL FIX: Before re-listing, verify the original seller still owns the mAIner
@@ -9680,36 +9655,20 @@ persistent actor class GameStateCanister() = this {
 
         var clearedCount : Nat = 0;
         
-        // Get all reserved mAIners
-        let reservedEntries = Iter.toArray(marketplaceReservedMainerAgentsStorage.entries());
-        
-        // Clear all reservations and return them to listings
-        for ((address, reservedEntry) in reservedEntries.vals()) {
-            // Cancel timers if they exist
-            switch (marketplaceReservationTimers.get(address)) {
-                case (?timerId) {
-                    Timer.cancelTimer(timerId);
-                    ignore marketplaceReservationTimers.remove(address);
-                };
-                case (null) {};
+        // Return the reserved mAIners to the listings, except those that are being bought right now
+        for (address in Iter.toArray(marketplaceReservedMainerAgentsStorage.keys()).vals()) {
+            if (not isMarketplacePurchaseRunning(address)) {
+                ignore removeMarketplaceReservedMainer(address);
+                clearedCount += 1;
             };
-            
-            // Return to listings
-            let listingEntry : Types.MainerMarketplaceListing = {
-                address = reservedEntry.address;
-                mainerType = reservedEntry.mainerType;
-                listedTimestamp = reservedEntry.listedTimestamp;
-                listedBy = reservedEntry.listedBy;
-                priceE8S = reservedEntry.priceE8S;
-                reservedBy = null;
-            };
-            ignore putMarketplaceListedMainer(listingEntry);
-            clearedCount += 1;
         };
-        
-        // Clear the reservation storages
-        marketplaceReservedMainerAgentsStorage := HashMap.HashMap(0, Text.equal, Text.hash);
-        userToMarketplaceReservedMainerStorage := HashMap.HashMap(0, Principal.equal, Principal.hash);
+
+        // Remove user entries that no reservation belongs to
+        for ((user, userEntry) in Iter.toArray(userToMarketplaceReservedMainerStorage.entries()).vals()) {
+            if (getMarketplaceReservedMainer(userEntry.address) == null) {
+                userToMarketplaceReservedMainerStorage.delete(user);
+            };
+        };
         
         let authRecord = { auth = "Cleared " # Nat.toText(clearedCount) # " marketplace reservations" };
         return #Ok(authRecord);
@@ -9801,6 +9760,9 @@ persistent actor class GameStateCanister() = this {
             };
         };
 
+        if (isMarketplacePurchaseRunning(reservationInput.address)) {
+            return #Err(#Other(PURCHASE_RUNNING_MESSAGE));
+        };
         // Verify mAIner is not reserved
         switch (getMarketplaceReservedMainer(reservationInput.address)) {
             case (null) { 
@@ -9875,6 +9837,10 @@ persistent actor class GameStateCanister() = this {
                     return #Err(#Unauthorized);
                 };
                 
+                if (isMarketplacePurchaseRunning(reservationInput.address)) {
+                    return #Err(#Other(PURCHASE_RUNNING_MESSAGE));
+                };
+
                 // Remove the reservation and put it back as a listing
                 switch (removeMarketplaceReservedMainer(reservationInput.address)) {
                     case (true) {

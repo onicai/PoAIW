@@ -150,6 +150,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       ICP_CLI_GITHUB_TOKEN: ${{ github.token }} # icp-cli downloads the local network from GitHub
       ICP_CLI_VERSION: "1.8.0"
+      MOC_VERSION: "0.16.2" # the one of DFX_VERSION
       UPGRADE_FROM: release-24 # the GameState release on prd
       WASM_DIR: ${{ github.workspace }}/wasms
     steps:
@@ -185,7 +186,14 @@ jobs:
           npm install -g "@icp-sdk/icp-cli@$ICP_CLI_VERSION"
           pip install pytest
 
-      - name: test the payments and the marketplace switch
+      - name: build the stand-in for the mAInerCreator
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/dfinity/motoko/releases/download/$MOC_VERSION/motoko-Linux-x86_64-$MOC_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          "$(find "$RUNNER_TEMP" -name moc -type f | head -1)" --enhanced-orthogonal-persistence \
+            -o wasms/mainer_creator_stub.wasm src/GameState/test_payments/MainerCreatorStub.mo
+
+      - name: test the payments and the marketplace
         working-directory: src/GameState
         run: make test-payments
 
