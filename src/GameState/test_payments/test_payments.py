@@ -191,6 +191,7 @@ def net() -> SimpleNamespace:
     n.account = account(n.game_state)
     n.redeemed_before_upgrade = transfer(n.account, ICP // 10, BUYER)
     ok(top_up(n, "buyers", BUYER, n.redeemed_before_upgrade))
+    ok(call(n.game_state, "setMarketplaceOpenAdmin", "(true)"))
     ok(list_mainer(n, "sold"))
     ok(reserve(n, "sold"))
 
@@ -256,8 +257,10 @@ def test__upgrade_keeps_the_state(net: SimpleNamespace) -> None:
 # The marketplace switch
 
 
-def test__marketplace_closed_after_the_upgrade(net: SimpleNamespace) -> None:
-    """Nothing new is accepted and no ICP is taken; cancelling works."""
+def test__marketplace_closed(net: SimpleNamespace) -> None:
+    """It is still open after the upgrade. Once closed, nothing new is accepted and no ICP is taken; cancelling works."""
+    assert "flag = true" in ok(call(net.game_state, "getMarketplaceOpenFlag", query=True))
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
     assert "flag = false" in ok(call(net.game_state, "getMarketplaceOpenFlag", identity=STRANGER, query=True))
     approve(net.game_state, PRICE + FEE, BUYER)
     before = balance(net.ids[BUYER])
