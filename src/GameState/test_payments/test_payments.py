@@ -175,7 +175,7 @@ def net() -> SimpleNamespace:
         install(address, "mainer_canister.wasm", "--mode", "install")
         ok(call(address, "setGameStateCanisterId", f'("{n.game_state}")'))
         manage("settings", "update", address, "--add-controller", n.creator, "-f")
-        ok(call(address, "assignAdminRole", f'(record {{ principal = "{ids[owner]}"; role = variant {{ AdminQuery }}; note = "mAIner owner" }})'))
+        ok(call(address, "assignAdminRole", f'(record {{ "principal" = "{ids[owner]}"; role = variant {{ AdminQuery }}; note = "mAIner owner" }})'))
         n.mainers[name] = SimpleNamespace(address=address, timestamp=i + 1)
         ok(call(n.game_state, "addMainerAgentCanister", f"(record {{ {mainer_fields(address, ids[owner], i + 1)} }})", registrar))
 

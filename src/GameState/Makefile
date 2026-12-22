@@ -45,7 +45,7 @@ test-payments:
 	done && \
 	trap 'icp network stop' EXIT && \
 	icp network start -d && \
-	pytest -vv --exitfirst test_payments.py
+	pytest -vv test_payments.py
 
 ###########################################################################
 # Local builds
