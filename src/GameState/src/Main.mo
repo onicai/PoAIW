@@ -10692,9 +10692,12 @@ persistent actor class GameStateCanister() = this {
         if (target.thresholdCycles == 0 or target.thresholdCycles > MAX_AUTO_TOPUP_THRESHOLD_CYCLES or target.topupCycles == 0 or target.topupCycles > MAX_AUTO_TOPUP_CYCLES) {
             return #Err(#Other("Need 0 < thresholdCycles <= " # Nat.toText(MAX_AUTO_TOPUP_THRESHOLD_CYCLES) # " and 0 < topupCycles <= " # Nat.toText(MAX_AUTO_TOPUP_CYCLES)));
         };
-        // The protocol treats cycles sent straight to a mAIner as an unofficial top-up and burns most of them
-        if (getMainerAgentCanister(Principal.toText(target.canisterId)) != null) {
-            return #Err(#Other("A mAIner can't be an auto top-up target"));
+        // The protocol treats cycles sent straight to a mAIner as an unofficial top-up and burns most of them.
+        // The ShareService is in the same registry, and is a valid target.
+        switch (getMainerAgentCanister(Principal.toText(target.canisterId))) {
+            case (?{ canisterType = #MainerAgent(#ShareService) }) {};
+            case (?_) { return #Err(#Other("A mAIner can't be an auto top-up target")); };
+            case (null) {};
         };
         let others = Array.filter<Types.AutoTopupTarget>(autoTopupTargets, func(t) { t.canisterId != target.canisterId });
         if (others.size() == autoTopupTargets.size() and autoTopupTargets.size() >= MAX_AUTO_TOPUP_TARGETS) {
