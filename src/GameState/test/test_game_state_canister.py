@@ -3089,3 +3089,24 @@ def test__runAutoTopupAdmin_tops_up(network: str) -> None:
         call("setProtocolCyclesBalanceBuffer", "(400 : nat)", network)
         call("removeAutoTopupTargetAdmin", f'(principal "{game_state}")', network)
         dfx_update_settings("--remove-controller", game_state)
+
+
+# =============================================================================
+# Rewards and payouts that failed (the money paths are in ../test_payments)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "method, argument",
+    [
+        ("getUnpaidRewardsAdmin", "()"),
+        ("sendUnpaidRewardsAdmin", "()"),
+        ("resolveUnpaidRewardsAdmin", '(record { ids = vec { 1 : nat }; isPaid = true; note = "" })'),
+        ("getFailedTeamPayoutsAdmin", "()"),
+        ("closeFailedTeamPayoutAdmin", '(record { paymentTransactionBlockId = 1 : nat64; note = "" })'),
+        ("getClosedPayoutsAdmin", "()"),
+        ("closeMainerTransferFailureAdmin", '(record { transactionId = 1 : nat; note = "" })'),
+    ],
+)
+def test__failed_payouts_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
+    assert call(method, argument, network) == "(variant { Err = variant { Unauthorized } })"

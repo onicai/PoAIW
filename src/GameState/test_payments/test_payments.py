@@ -4,7 +4,7 @@ The smoke tests in ../test run on a dfx network without an ICP ledger, so they c
 This suite runs on an icp-cli local network, which has the ICP ledger, the CMC and the cycles ledger.
 It installs the GameState of the last release first and upgrades it to the new build, as on prd.
 
-`make test-payments` runs it, and test_payment_once.py after it. It needs in $WASM_DIR:
+`make test-payments` runs it, and test_payment_once.py and test_payouts.py after it. It needs in $WASM_DIR:
   game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm, funnai_treasury_canister.wasm: the new build
   released/game_state_canister.wasm and .did: the release to upgrade from
   icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
@@ -140,13 +140,13 @@ def upgrade(net: SimpleNamespace) -> None:
     manage("start", net.game_state)
 
 
-def funnai_ledger(game_state: str, owners: list[str]) -> str:
-    """A FUNNAI ledger with 100 FUNNAI for each owner, and GameState open for FUNNAI top-ups"""
+def funnai_ledger(game_state: str, owners: list[str], minter: str = "") -> str:
+    """A FUNNAI ledger with 100 FUNNAI for each owner, and GameState open for FUNNAI top-ups. GameState mints, or the given minter."""
     ledger = create_canister("5t")
     balances = "; ".join(f"record {{ {account(owner)}; {100 * ICP} : nat }}" for owner in owners)
     init = (
         f'(variant {{ Init = record {{ decimals = opt (8 : nat8); token_symbol = "FUNNAI"; token_name = "FUNNAI"; transfer_fee = 1 : nat; metadata = vec {{}}; '
-        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {account(game_state)}; initial_balances = vec {{ {balances} }}; "
+        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {account(minter or game_state)}; initial_balances = vec {{ {balances} }}; "
         f'archive_options = record {{ num_blocks_to_archive = 1000 : nat64; trigger_threshold = 2000 : nat64; controller_id = principal "{game_state}" }} }} }})'
     )
     install(ledger, "icrc1_ledger.wasm.gz", "--mode", "install", "--args", init)
@@ -586,6 +586,24 @@ def test__the_ledger_refuses_the_fee(net: SimpleNamespace) -> None:
     (failure,) = [f for f in failures(net) if "BadFee" in f]
     assert failure.startswith(FEE_STAYED) and f"Not sent: {PRICE // 10 - FEE} e8s" in failure
     assert balance(net.game_state) == game_state_before + PRICE // 10
+
+
+def test__an_admin_closes_a_failure(net: SimpleNamespace) -> None:
+    """It leaves the list, and stays closed after an upgrade"""
+    known = settled_failures(net)
+    (transaction,) = re.findall(r"\btransactionId = (\d+)", call(net.game_state, "getMainerTransferFailuresAdmin", query=True))[:1]
+
+    def close(identity: str) -> str:
+        return call(net.game_state, "closeMainerTransferFailureAdmin", f'(record {{ transactionId = {transaction} : nat; note = "paid by hand" }})', identity)
+
+    refused(close(SELLER), "Unauthorized")
+    assert failures(net) == known
+    ok(close(ADMIN))
+    refused(close(ADMIN), "InvalidId")
+    upgrade(net)
+    assert len(failures(net)) == len(known) - 1
+    resolved = ok(call(net.game_state, "getResolvedMainerTransferFailuresAdmin", query=True))
+    assert f"transactionId = {transaction} " in resolved and 'resolvedNote = opt "paid by hand"' in resolved
 
 
 def test__the_transfer_of_the_fee_traps(net: SimpleNamespace) -> None:

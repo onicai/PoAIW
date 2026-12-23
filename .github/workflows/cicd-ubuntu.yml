@@ -186,12 +186,13 @@ jobs:
           npm install -g "@icp-sdk/icp-cli@$ICP_CLI_VERSION"
           pip install pytest icp-py-core==2.3.1 'httpx[http2]'
 
-      - name: build the stand-in for the mAInerCreator
+      - name: build the stand-ins for the mAInerCreator and the FUNNAI ledger
         run: |
           set -euo pipefail
           curl -fsSL "https://github.com/dfinity/motoko/releases/download/$MOC_VERSION/motoko-Linux-x86_64-$MOC_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP"
-          "$(find "$RUNNER_TEMP" -name moc -type f | head -1)" --enhanced-orthogonal-persistence \
-            -o wasms/mainer_creator_stub.wasm src/GameState/test_payments/MainerCreatorStub.mo
+          moc=$(find "$RUNNER_TEMP" -name moc -type f | head -1)
+          "$moc" --enhanced-orthogonal-persistence -o wasms/mainer_creator_stub.wasm src/GameState/test_payments/MainerCreatorStub.mo
+          "$moc" --enhanced-orthogonal-persistence -o wasms/ledger_proxy_stub.wasm src/GameState/test_payments/LedgerProxyStub.mo
 
       - name: test the payments and the marketplace
         working-directory: src/GameState

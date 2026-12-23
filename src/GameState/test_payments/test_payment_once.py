@@ -39,6 +39,7 @@ from test_payments import (
     refused,
     timestamps,
     transfer,
+    wait_until,
 )
 
 TOP_UP, TOP_UP_ANY, CREATE = "topUpCyclesForMainerAgent", "topUpCyclesForAnyMainerAgent", "createUserMainerAgent"
@@ -334,6 +335,7 @@ def test__the_shares_of_equal_payments(disbursing: SimpleNamespace, method: str,
             break
         time.sleep(0.5)
     assert paid == expected
+    wait_until(lambda: "vec {}" in ok(call(net.game_state, "getFailedTeamPayoutsAdmin", query=True)), 10)
 
     payouts = call(ICP_LEDGER, "query_blocks", f"(record {{ start = {first_payout} : nat64; length = 100 : nat64 }})", query=True)
     assert set(blocks) <= {int(memo) for memo in re.findall(r"\bmemo = (\d+)", payouts)}

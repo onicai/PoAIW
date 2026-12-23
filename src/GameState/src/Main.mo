@@ -511,47 +511,84 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func disburseIncomingFundsToTeam(amountToDisburse : Nat, paymentTransactionBlockId : Nat64) : async Types.AuthRecordResult {
-        D.print("GameState: disburseIncomingFundsToTeam - DISBURSE_FUNDS_TO_TEAM: " # debug_show(DISBURSE_FUNDS_TO_TEAM)); 
-        if (not DISBURSE_FUNDS_TO_TEAM) {
+    // Recorded before each payout and removed once it is paid. A stopping canister refuses its own calls,
+    // so nothing else would show a payout that was about to start when an upgrade begins.
+    var failedTeamPayouts : [Types.FailedTeamPayout] = [];
+    var closedPayouts : List.List<Types.ClosedPayout> = List.nil<Types.ClosedPayout>();
+
+    private func removeFailedTeamPayout(paymentTransactionBlockId : Nat64) {
+        failedTeamPayouts := Array.filter<Types.FailedTeamPayout>(failedTeamPayouts, func(p) { p.paymentTransactionBlockId != paymentTransactionBlockId });
+    };
+
+    private func putFailedTeamPayout(paymentTransactionBlockId : Nat64, amountE8s : Nat, reason : Text) {
+        D.print("GameState: putFailedTeamPayout - " # debug_show(paymentTransactionBlockId, amountE8s, reason));
+        removeFailedTeamPayout(paymentTransactionBlockId);
+        failedTeamPayouts := Array.append<Types.FailedTeamPayout>(failedTeamPayouts, [{ paymentTransactionBlockId; amountE8s; recordedAt = Nat64.fromNat(Int.abs(Time.now())); reason }]);
+    };
+
+    private func putClosedPayout(payout : { #Reward : Types.UnpaidReward; #TeamPayout : Types.FailedTeamPayout }, closedBy : Principal, note : Text) {
+        closedPayouts := List.push<Types.ClosedPayout>({ payout; closedAt = Nat64.fromNat(Int.abs(Time.now())); closedBy; note }, closedPayouts);
+    };
+
+    public query (msg) func getFailedTeamPayoutsAdmin() : async Types.FailedTeamPayoutsResult {
+        if (not Principal.isController(msg.caller)) {
             return #Err(#Unauthorized);
         };
-        D.print("GameState: disburseIncomingFundsToTeam - amountToDisburse: " # debug_show(amountToDisburse)); 
+        return #Ok(failedTeamPayouts);
+    };
+
+    // Closing sends nothing
+    public shared (msg) func closeFailedTeamPayoutAdmin(input : Types.CloseFailedTeamPayoutInput) : async Types.AuthRecordResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        switch (Array.find<Types.FailedTeamPayout>(failedTeamPayouts, func(p) { p.paymentTransactionBlockId == input.paymentTransactionBlockId })) {
+            case (null) { return #Err(#InvalidId); };
+            case (?payout) {
+                putClosedPayout(#TeamPayout(payout), msg.caller, input.note);
+                removeFailedTeamPayout(input.paymentTransactionBlockId);
+                return #Ok({ auth = "You closed the team payout of payment block " # Nat64.toText(input.paymentTransactionBlockId) });
+            };
+        };
+    };
+
+    // The rewards and team payouts that an admin closed
+    public query (msg) func getClosedPayoutsAdmin() : async Types.ClosedPayoutsResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        return #Ok(List.toArray(closedPayouts));
+    };
+
+    // The caller has recorded the payout with putFailedTeamPayout
+    private func disburseIncomingFundsToTeam(amountToDisburse : Nat, paymentTransactionBlockId : Nat64) : async () {
         // amountToDisburse is in e8s
         let E8S_PER_ICP : Nat = 100_000_000; // 10^8 e8s per ICP
         if (amountToDisburse > 100 * E8S_PER_ICP) {
             // Block big disbursements as a security measurement
-            return #Err(#Unauthorized);
+            putFailedTeamPayout(paymentTransactionBlockId, amountToDisburse, "Not sent: above the cap of 100 ICP");
+            return;
         };
-        
-        let amountForTransfer : TokenLedger.Tokens = { e8s : Nat64 = Nat64.fromNat(amountToDisburse); };
-        D.print("GameState: disburseIncomingFundsToTeam - amountForTransfer: " # debug_show(amountForTransfer)); 
-        let transferArgs : Types.IcpTransferArgsAccount = {
-            amount : TokenLedger.Tokens = amountForTransfer;
-            to = TEAM_WALLET_ADDRESS;     
-        };
-        D.print("GameState: disburseIncomingFundsToTeam - transferArgs: " # debug_show(transferArgs)); 
 
+        let transferArgs : Types.IcpTransferArgsAccount = {
+            amount : TokenLedger.Tokens = { e8s : Nat64 = Nat64.fromNat(amountToDisburse); };
+            to = TEAM_WALLET_ADDRESS;
+        };
         let transferResult : Types.IcpTransferResult = try {
             await transferToTeam(transferArgs, paymentTransactionBlockId);
         } catch (e) {
-            #Err(#Other("Reject message: " # Error.message(e)));
+            #Err(#Other(UNKNOWN_IF_SENT # Error.message(e)));
         };
-        D.print("GameState: disburseIncomingFundsToTeam - transferResult: " # debug_show(transferResult)); 
+        D.print("GameState: disburseIncomingFundsToTeam - transferResult: " # debug_show(transferResult));
 
-        // Check if the transfer was successful
         switch (transferResult) {
-            case (#Err(transferError)) {
-                D.print("GameState: disburseIncomingFundsToTeam - transferError: " # debug_show(transferError)); 
-                return #Err(#Other("Couldn't transfer funds:\n" # debug_show (transferError)));
-            };
-            case (#Ok(blockIndex)) {
-                D.print("GameState: disburseIncomingFundsToTeam - blockIndex: " # debug_show(blockIndex));
-                let authRecord = { auth = "You disbursed ICP with this block index: " # debug_show (blockIndex) };
-                return #Ok(authRecord);
-            };
+            case (#Err(#Other(reason))) { putFailedTeamPayout(paymentTransactionBlockId, amountToDisburse, reason); };
+            case (#Err(error)) { putFailedTeamPayout(paymentTransactionBlockId, amountToDisburse, debug_show(error)); };
+            case (#Ok(_)) { removeFailedTeamPayout(paymentTransactionBlockId); };
         };
     };
+
+    transient let UNKNOWN_IF_SENT : Text = "Unknown if sent, check the ledger: ";
 
     // ICP Ledger
     private func transfer(args : Types.IcpTransferArgs) : async Types.IcpTransferResult {
@@ -629,13 +666,13 @@ persistent actor class GameStateCanister() = this {
             // Check if the transfer was successful
             switch (transferResult) {
                 case (#Err(transferError)) {
-                    return #Err(#Other("Couldn't transfer funds:\n" # debug_show (transferError)));
+                    return #Err(#Other("Not sent: " # debug_show (transferError)));
                 };
                 case (#Ok(blockIndex)) { return #Ok(blockIndex) };
             };
         } catch (error : Error) {
             // catch any errors that might occur during the transfer
-            return #Err(#Other("Reject message: " # Error.message(error)));
+            return #Err(#Other(UNKNOWN_IF_SENT # Error.message(error)));
         };
     };
 
@@ -5080,6 +5117,7 @@ persistent actor class GameStateCanister() = this {
             // Disburse incoming ICP to team (instead of CMC as no conversion was needed) if applicable
             try {
                 if (DISBURSE_FUNDS_TO_TEAM and amountForMainer > 0) {
+                    putFailedTeamPayout(transactionEntry.paymentTransactionBlockId, amountForMainer, "On its way. If this entry stays, check the ledger");
                     ignore disburseIncomingFundsToTeam(amountForMainer, transactionEntry.paymentTransactionBlockId);
                 };
             } catch (error : Error) {
@@ -8464,44 +8502,169 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    // Helper function to mint a reward on the token ledger
-    private func mintRewardOnTokenLedger(participantEntryToReward : Types.ChallengeParticipantEntry) : async Bool {
-        let TokenLedger_Actor : TokenLedger.TOKEN_LEDGER = actor (TOKEN_LEDGER_CANISTER_ID);
+    // Rewards that the token ledger has not confirmed. Each is recorded before it is sent, and removed once it is paid.
+    var unpaidRewardsStable : [(Nat, Types.UnpaidReward)] = [];
+    transient var unpaidRewards : HashMap.HashMap<Nat, Types.UnpaidReward> = HashMap.HashMap(0, Nat.equal, Hash.hash);
+    var rewardCounter : Nat = 0;
+    transient let rewardsInFlight : HashMap.HashMap<Nat, ()> = HashMap.HashMap(0, Nat.equal, Hash.hash);
+    // The ledger recognises a repeated transfer for 24 hours; an hour of margin for clocks and slow calls
+    transient let REWARD_RESEND_WINDOW_NS : Nat64 = 23 * 3_600_000_000_000;
+    // The canister has at most 500 open calls to itself or to the ledger
+    transient let MAX_REWARD_RETRIES : Nat = 100;
+    transient let MAX_LISTED_REWARDS : Nat = 2_000;
 
-        let args : TokenLedger.TransferArg = {
-            from_subaccount = null;
-            to = {
-                owner = participantEntryToReward.ownedBy;
-                subaccount = null;
-            };
-            amount = participantEntryToReward.reward.amount;
-            fee = null;
-            memo = null;
-            created_at_time = null;
-        };
+    private func recordReward(challengeId : Text, participantEntry : Types.ChallengeParticipantEntry) : Nat {
+        rewardCounter += 1;
+        unpaidRewards.put(rewardCounter, {
+            id = rewardCounter;
+            challengeId;
+            submissionId = participantEntry.submissionId;
+            owner = participantEntry.ownedBy;
+            amount = participantEntry.reward.amount;
+            recordedAt = Nat64.fromNat(Int.abs(Time.now()));
+            sentAt = null;
+            lastError = "";
+        });
+        return rewardCounter;
+    };
 
-        try {
-            // Call the ledger's icrc1_transfer function
-            let result = await TokenLedger_Actor.icrc1_transfer(args);
+    private func isInResendWindow(sentAt : Nat64) : Bool {
+        Nat64.fromNat(Int.abs(Time.now())) < sentAt + REWARD_RESEND_WINDOW_NS;
+    };
 
-            switch (result) {
-                case (#Ok(blockIndex)) {
-                    D.print("GameState: mintRewardOnTokenLedger - sending tokens successful: " # debug_show(blockIndex));
-                    return true;
-                };
-                case (#Err(err)) {
-                    D.print("GameState: mintRewardOnTokenLedger - Transfer error: " # debug_show(err));
-                    return false;
-                };
-            };
-        } catch (e) {
-            D.print("GameState: mintRewardOnTokenLedger - Failed to call ledger: " # Error.message(e));
+    private func canSendReward(reward : Types.UnpaidReward) : Bool {
+        if (rewardsInFlight.get(reward.id) != null) {
             return false;
+        };
+        switch (reward.sentAt) {
+            case (null) { true };
+            case (?sentAt) { isInResendWindow(sentAt) };
         };
     };
 
+    // Mint a recorded reward. A reward that may have been paid is only sent again as the very same transfer:
+    // the ledger then refuses it as a duplicate if the first one went through.
+    private func sendReward(id : Nat) : async () {
+        let reward : Types.UnpaidReward = switch (unpaidRewards.get(id)) {
+            case (null) { return; };
+            case (?entry) { entry };
+        };
+        if (not canSendReward(reward)) {
+            return;
+        };
+        let sentAt : Nat64 = switch (reward.sentAt) {
+            case (null) { Nat64.fromNat(Int.abs(Time.now())) };
+            case (?time) { time };
+        };
+        let TokenLedger_Actor : TokenLedger.TOKEN_LEDGER = actor (TOKEN_LEDGER_CANISTER_ID);
+        let transferArg : TokenLedger.TransferArg = {
+            from_subaccount = null;
+            to = { owner = reward.owner; subaccount = null };
+            amount = reward.amount;
+            fee = null;
+            memo = ?Text.encodeUtf8("reward " # Nat.toText(id));
+            created_at_time = ?sentAt;
+        };
+        rewardsInFlight.put(id, ());
+        unpaidRewards.put(id, { reward with sentAt = ?sentAt; lastError = "No answer from the ledger yet" });
+        try {
+            switch (await* transferOnce(func() : async* TokenLedger.Result_3 { await TokenLedger_Actor.icrc1_transfer(transferArg) })) {
+                case (#Done(_)) { unpaidRewards.delete(id); };
+                // This attempt paid nothing. An earlier one still may have: reward.sentAt says so.
+                case (#Refused(error)) { unpaidRewards.put(id, { reward with lastError = error }); };
+                case (#Unknown(error)) { unpaidRewards.put(id, { reward with sentAt = ?sentAt; lastError = error }); };
+            };
+        } catch (e) {
+            unpaidRewards.put(id, { reward with sentAt = ?sentAt; lastError = Error.message(e) });
+        } finally {
+            rewardsInFlight.delete(id);
+        };
+    };
+
+    // Returns how many it started. The rest stays recorded.
+    private func startRewards(ids : [Nat]) : async* Nat {
+        var started : Nat = 0;
+        try {
+            for (id in ids.vals()) {
+                ignore sendReward(id);
+                started += 1;
+            };
+        } catch (e) {
+            D.print("GameState: startRewards - " # Error.message(e));
+        };
+        return started;
+    };
+
+    private func compareRewards(a : Types.UnpaidReward, b : Types.UnpaidReward) : Order.Order {
+        Nat.compare(a.id, b.id);
+    };
+
+    private func getRewardsToRetry() : [Nat] {
+        let rewards = Array.sort(Array.filter(Iter.toArray(unpaidRewards.vals()), canSendReward), compareRewards);
+        return Array.tabulate<Nat>(Nat.min(rewards.size(), MAX_REWARD_RETRIES), func(i) { rewards[i].id });
+    };
+
+    public query (msg) func getUnpaidRewardsAdmin() : async Types.UnpaidRewardsResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        let rewards = Array.sort(Iter.toArray(unpaidRewards.vals()), compareRewards);
+        return #Ok({ total = rewards.size(); rewards = Array.subArray(rewards, 0, Nat.min(rewards.size(), MAX_LISTED_REWARDS)) });
+    };
+
+    // Also happens each time a challenge closes. Rewards that may have been paid more than 23 hours ago are left out.
+    public shared (msg) func sendUnpaidRewardsAdmin() : async Types.NatResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        try {
+            return #Ok(await* startRewards(getRewardsToRetry()));
+        } catch (e) {
+            return #Err(#Other(Error.message(e)));
+        };
+    };
+
+    // For rewards that sendUnpaidRewardsAdmin can't settle, after a look at the ledger. Changes all of them or none.
+    public shared (msg) func resolveUnpaidRewardsAdmin(input : Types.ResolveUnpaidRewardsInput) : async Types.AuthRecordResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        for (id in input.ids.vals()) {
+            switch (unpaidRewards.get(id)) {
+                case (null) { return #Err(#Other("There is no unpaid reward " # Nat.toText(id))); };
+                case (?reward) {
+                    if (rewardsInFlight.get(id) != null) {
+                        return #Err(#Other("Reward " # Nat.toText(id) # " is being sent right now"));
+                    };
+                    switch (reward.sentAt) {
+                        case (?sentAt) {
+                            if (not input.isPaid and isInResendWindow(sentAt)) {
+                                return #Err(#Other("Reward " # Nat.toText(id) # " can still be sent safely with sendUnpaidRewardsAdmin"));
+                            };
+                        };
+                        case (null) {};
+                    };
+                };
+            };
+        };
+        for (id in input.ids.vals()) {
+            switch (unpaidRewards.get(id)) {
+                case (null) {}; // given twice
+                case (?reward) {
+                    if (input.isPaid) {
+                        putClosedPayout(#Reward(reward), msg.caller, input.note);
+                        unpaidRewards.delete(id);
+                    } else {
+                        unpaidRewards.put(id, { reward with sentAt = null; lastError = "Not on the ledger: " # input.note });
+                    };
+                };
+            };
+        };
+        return #Ok({ auth = "You resolved " # Nat.toText(input.ids.size()) # " unpaid rewards" });
+    };
+
     // Helper function to distribute rewards to the winners and participants of a challenge
-    private func distributeRewardForChallenge(challengeWinnerDeclaration : Types.ChallengeWinnerDeclaration) : async Bool {
+    private func distributeRewardForChallenge(challengeWinnerDeclaration : Types.ChallengeWinnerDeclaration) : async* Bool {
         /* challengeWinnerDeclaration looks like:
             public type ChallengeWinnerDeclaration = {
                 challengeId : Text;
@@ -8519,20 +8682,23 @@ persistent actor class GameStateCanister() = this {
                 reward : ChallengeWinnerReward;
             };
         */
-        // Send rewards to mAIners
-        // Reward winner
-        ignore mintRewardOnTokenLedger(challengeWinnerDeclaration.winner);
-
-        // Reward second place
-        ignore mintRewardOnTokenLedger(challengeWinnerDeclaration.secondPlace);
-
-        // Reward third place
-        ignore mintRewardOnTokenLedger(challengeWinnerDeclaration.thirdPlace);
-
-        // Rewards participants
-        let participantsIter : Iter.Iter<Types.ChallengeParticipantEntry> = Iter.fromList(challengeWinnerDeclaration.participants);
-        for (participantEntry in participantsIter) {
-            ignore mintRewardOnTokenLedger(participantEntry);            
+        // Record every reward before the first one is sent
+        let newRewards = Buffer.Buffer<Nat>(0);
+        func record(participantEntry : Types.ChallengeParticipantEntry) {
+            if (participantEntry.reward.amount > 0) {
+                newRewards.add(recordReward(challengeWinnerDeclaration.challengeId, participantEntry));
+            };
+        };
+        let earlierRewards : [Nat] = getRewardsToRetry();
+        record(challengeWinnerDeclaration.winner);
+        record(challengeWinnerDeclaration.secondPlace);
+        record(challengeWinnerDeclaration.thirdPlace);
+        List.iterate(challengeWinnerDeclaration.participants, record);
+        try {
+            ignore await* startRewards(Buffer.toArray(newRewards));
+            ignore await* startRewards(earlierRewards);
+        } catch (e) {
+            D.print("GameState: distributeRewardForChallenge - " # Error.message(e));
         };
 
         return true;
@@ -8555,7 +8721,13 @@ persistent actor class GameStateCanister() = this {
                     case (?challengeWinnerDeclaration) {
                         D.print("GameState: finalizeOpenChallenge - ranked and declared winner: " # debug_show(challengeWinnerDeclaration));
                         // Distribute reward to winners and participants
-                        switch (await distributeRewardForChallenge(challengeWinnerDeclaration)) {
+                        let isDistributed : Bool = try {
+                            await* distributeRewardForChallenge(challengeWinnerDeclaration);
+                        } catch (e) {
+                            D.print("GameState: finalizeOpenChallenge - " # Error.message(e));
+                            false;
+                        };
+                        switch (isDistributed) {
                             case (false) {
                                 return false;
                             };
@@ -9154,6 +9326,17 @@ persistent actor class GameStateCanister() = this {
             resolvedNote : Text = resolveInput.resolvedNote;
         };
         return resolveMainerTransferFailure(resolveInputWithCaller);
+    };
+
+    // resolveMainerTransferFailureAdmin is a query, so it stores nothing. This one does. Closing sends nothing.
+    public shared (msg) func closeMainerTransferFailureAdmin(input : Types.CloseMainerTransferFailureInput) : async Types.AuthRecordResult {
+        if (not Principal.isController(msg.caller)) {
+            return #Err(#Unauthorized);
+        };
+        if (not resolveMainerTransferFailure({ transactionId = input.transactionId; resolvedBy = msg.caller; resolvedNote = input.note })) {
+            return #Err(#InvalidId);
+        };
+        return #Ok({ auth = "You closed mAIner transfer failure " # Nat.toText(input.transactionId) });
     };
 
     public query (msg) func getResolvedMainerTransferFailuresAdmin() : async Types.MainerTransferFailuresResult {
@@ -11068,6 +11251,7 @@ persistent actor class GameStateCanister() = this {
         userToMarketplaceReservedMainerStorageStable := Iter.toArray(userToMarketplaceReservedMainerStorage.entries());
         marketplaceSalesHistoryStable := Buffer.toArray(marketplaceSalesHistory);
         marketplaceMainerTransferFailuresStorageStable := Iter.toArray(marketplaceMainerTransferFailuresStorage.entries());
+        unpaidRewardsStable := Iter.toArray(unpaidRewards.entries());
     };
 
     system func postupgrade() {
@@ -11117,5 +11301,7 @@ persistent actor class GameStateCanister() = this {
         marketplaceSalesHistoryStable := [];
         marketplaceMainerTransferFailuresStorage := HashMap.fromIter(Iter.fromArray(marketplaceMainerTransferFailuresStorageStable), marketplaceMainerTransferFailuresStorageStable.size(), Nat.equal, Hash.hash);
         marketplaceMainerTransferFailuresStorageStable := [];
+        unpaidRewards := HashMap.fromIter(Iter.fromArray(unpaidRewardsStable), unpaidRewardsStable.size(), Nat.equal, Hash.hash);
+        unpaidRewardsStable := [];
     };
 };
