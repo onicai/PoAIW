@@ -511,7 +511,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func disburseIncomingFundsToTeam(amountToDisburse : Nat) : async Types.AuthRecordResult {
+    private func disburseIncomingFundsToTeam(amountToDisburse : Nat, paymentTransactionBlockId : Nat64) : async Types.AuthRecordResult {
         D.print("GameState: disburseIncomingFundsToTeam - DISBURSE_FUNDS_TO_TEAM: " # debug_show(DISBURSE_FUNDS_TO_TEAM)); 
         if (not DISBURSE_FUNDS_TO_TEAM) {
             return #Err(#Unauthorized);
@@ -532,7 +532,11 @@ persistent actor class GameStateCanister() = this {
         };
         D.print("GameState: disburseIncomingFundsToTeam - transferArgs: " # debug_show(transferArgs)); 
 
-        let transferResult : Types.IcpTransferResult = await transferToTeam(transferArgs);
+        let transferResult : Types.IcpTransferResult = try {
+            await transferToTeam(transferArgs, paymentTransactionBlockId);
+        } catch (e) {
+            #Err(#Other("Reject message: " # Error.message(e)));
+        };
         D.print("GameState: disburseIncomingFundsToTeam - transferResult: " # debug_show(transferResult)); 
 
         // Check if the transfer was successful
@@ -592,7 +596,8 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func transferToTeam(args : Types.IcpTransferArgsAccount) : async Types.IcpTransferResult {
+    // The ledger refuses equal transfers at the same ledger time as duplicates, so each payout needs its own memo
+    private func transferToTeam(args : Types.IcpTransferArgsAccount, memo : Nat64) : async Types.IcpTransferResult {
         let derivedTeamWalletAccount : Text = Utils.bytesToText(Blob.toArray(TEAM_WALLET_ADDRESS));
         if (derivedTeamWalletAccount != TEAM_WALLET_ICP_NATIVE_ACCOUNT_IDENTIFIER) {
             return #Err(#Other("Team wallet account derivation mismatch"));
@@ -612,7 +617,7 @@ persistent actor class GameStateCanister() = this {
         let transferArgs : TokenLedger.TransferArgs = {
             to : Blob = args.to;
             fee : TokenLedger.Tokens = { e8s : Nat64 = 10_000; };
-            memo : Nat64 = 42;
+            memo : Nat64 = memo;
             from_subaccount : ?Blob = null;
             created_at_time = null;
             amount : TokenLedger.Tokens = args.amount;
@@ -5075,7 +5080,7 @@ persistent actor class GameStateCanister() = this {
             // Disburse incoming ICP to team (instead of CMC as no conversion was needed) if applicable
             try {
                 if (DISBURSE_FUNDS_TO_TEAM and amountForMainer > 0) {
-                    ignore disburseIncomingFundsToTeam(amountForMainer);
+                    ignore disburseIncomingFundsToTeam(amountForMainer, transactionEntry.paymentTransactionBlockId);
                 };
             } catch (error : Error) {
                 D.print("GameState: handleIncomingFunds - no conversion necessary, disburse to team error: "# Error.message(error));
