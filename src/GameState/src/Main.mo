@@ -9244,7 +9244,7 @@ persistent actor class GameStateCanister() = this {
         var settled : Bool = false;
         marketplacePurchasesRunning.put(mainerAddress, ());
         try {
-            let result = await* purchaseReservedMainer(reservation, msg.caller, mainerCreatorAddress, sellerAmountE8s);
+            let result = await* purchaseReservedMainer(reservation, msg.caller, mainerCreatorAddress, sellerAmountE8s, protocolFee);
             settled := true;
             return [?result];
         } catch (e) {
@@ -9270,8 +9270,12 @@ persistent actor class GameStateCanister() = this {
     };
 
     private func recordMarketplaceFailure(reservation : Types.MainerMarketplaceListing, buyer : Principal, reason : Text) {
-        D.print("GameState: recordMarketplaceFailure - "# reason # " "# debug_show(reservation));
-        ignore putMainerTransferFailure({
+        ignore putMarketplaceFailure(reservation, buyer, reason);
+    };
+
+    private func putMarketplaceFailure(reservation : Types.MainerMarketplaceListing, buyer : Principal, reason : Text) : Types.MainerTransferFailure {
+        D.print("GameState: putMarketplaceFailure - "# reason # " "# debug_show(reservation));
+        putMainerTransferFailure({
             transactionId = getNextMainerMarketplaceTransactionId();
             seller = reservation.listedBy;
             buyer;
@@ -9306,8 +9310,8 @@ persistent actor class GameStateCanister() = this {
         return #Unknown(lost);
     };
 
-    // Pays ICP of a purchase out of the default account. Returns what an admin must know when that failed.
-    private func payFromMarketplace(to : Principal, amountE8s : Nat, purpose : Text, paymentBlock : Nat) : async* ?Text {
+    // Pays ICP of a purchase out of the default account. Returns the block, or what an admin must know when that failed.
+    private func payFromMarketplace(to : Principal, amountE8s : Nat, purpose : Text, paymentBlock : Nat) : async* Types.Result<Nat, Text> {
         let memo : Text = purpose # " " # Nat.toText(paymentBlock);
         let transferArg : TokenLedger.TransferArg = {
             to = { owner = to; subaccount = null };
@@ -9320,17 +9324,17 @@ persistent actor class GameStateCanister() = this {
         let details : Text = Nat.toText(amountE8s) # " e8s to " # Principal.toText(to) # ", memo '" # memo # "': ";
         try {
             switch (await* transferOnce(func() : async* TokenLedger.Result_3 { await ICP_LEDGER_ACTOR.icrc1_transfer(transferArg) })) {
-                case (#Done(_)) { null };
-                case (#Refused(error)) { ?("Not sent: " # details # error) };
-                case (#Unknown(error)) { ?("Unknown if sent, check the ledger: " # details # error) };
+                case (#Done(blockIndex)) { #Ok(blockIndex) };
+                case (#Refused(error)) { #Err("Not sent: " # details # error) };
+                case (#Unknown(error)) { #Err("Unknown if sent, check the ledger: " # details # error) };
             };
         } catch (e) {
-            ?("Unknown if sent, check the ledger: " # details # Error.message(e));
+            #Err("Unknown if sent, check the ledger: " # details # Error.message(e));
         };
     };
 
     // The caller has checked the reservation and holds the mAIner in marketplacePurchasesRunning
-    private func purchaseReservedMainer(reservation : Types.MainerMarketplaceListing, buyer : Principal, mainerCreatorAddress : Text, sellerAmountE8s : Nat) : async* ICRC37.Service.TransferFromResult {
+    private func purchaseReservedMainer(reservation : Types.MainerMarketplaceListing, buyer : Principal, mainerCreatorAddress : Text, sellerAmountE8s : Nat, protocolFeeE8s : Nat) : async* ICRC37.Service.TransferFromResult {
         let mainerAddress : Text = reservation.address;
         let seller : Principal = reservation.listedBy;
         let priceE8s : Nat = reservation.priceE8S;
@@ -9384,22 +9388,22 @@ persistent actor class GameStateCanister() = this {
         switch (grantError, currentEntry) {
             case (null, ?mainerEntry) {
                 if (mainerEntry.ownedBy == seller) {
-                    return await* completeSale(reservation, mainerEntry, buyer, creatorCanisterActor, sellerAmountE8s, paymentBlock);
+                    return await* completeSale(reservation, mainerEntry, buyer, creatorCanisterActor, sellerAmountE8s, protocolFeeE8s, paymentBlock);
                 };
             };
             case (_) {};
         };
 
         // The mAIner was not transferred, so refund the buyer
-        let refundError : ?Text = try {
+        let refund : Types.Result<Nat, Text> = try {
             await* payFromMarketplace(buyer, priceE8s - ICP_LEDGER_FEE_E8S, "refund", paymentBlock);
         } catch (e) {
-            ?Error.message(e);
+            #Err(Error.message(e));
         };
 
-        let refundMessage : Text = switch (refundError) {
-            case (null) { "Controller update failed, ICP refunded" };
-            case (?error) {
+        let refundMessage : Text = switch (refund) {
+            case (#Ok(_)) { "Controller update failed, ICP refunded" };
+            case (#Err(error)) {
                 recordMarketplaceFailure(reservation, buyer, "Refund to the buyer failed. " # error);
                 "Controller update failed, error refunding ICP";
             };
@@ -9434,7 +9438,7 @@ persistent actor class GameStateCanister() = this {
     };
 
     // From here on the sale stands: a step that fails is recorded for an admin and doesn't stop the next one
-    private func completeSale(reservation : Types.MainerMarketplaceListing, mainerEntry : Types.OfficialMainerAgentCanister, buyer : Principal, creatorCanisterActor : Types.MainerCreator_Actor, sellerAmountE8s : Nat, paymentBlock : Nat) : async* ICRC37.Service.TransferFromResult {
+    private func completeSale(reservation : Types.MainerMarketplaceListing, mainerEntry : Types.OfficialMainerAgentCanister, buyer : Principal, creatorCanisterActor : Types.MainerCreator_Actor, sellerAmountE8s : Nat, protocolFeeE8s : Nat, paymentBlock : Nat) : async* ICRC37.Service.TransferFromResult {
         let seller : Principal = mainerEntry.ownedBy;
         let newMainerEntry : Types.OfficialMainerAgentCanister = { mainerEntry with ownedBy = buyer };
         ignore putMainerAgentCanister(mainerEntry.address, newMainerEntry);
@@ -9459,16 +9463,68 @@ persistent actor class GameStateCanister() = this {
             case (?error) { recordMarketplaceFailure(reservation, buyer, "revokeAdminRoleOnMainerCanister failed for the seller: " # error) };
         };
 
-        let payoutError : ?Text = try {
+        let payout : Types.Result<Nat, Text> = try {
             await* payFromMarketplace(seller, sellerAmountE8s, "sale", paymentBlock);
         } catch (e) {
-            ?Error.message(e);
+            #Err(Error.message(e));
         };
-        switch (payoutError) {
-            case (null) {};
-            case (?error) { recordMarketplaceFailure(reservation, buyer, "Failed to send ICP to seller. " # error) };
+        switch (payout) {
+            case (#Ok(_)) {
+                try {
+                    await* startMarketplaceFeeTransfer(reservation, buyer, protocolFeeE8s, paymentBlock);
+                } catch (e) {
+                    D.print("GameState: completeSale - startMarketplaceFeeTransfer: " # Error.message(e));
+                };
+            };
+            case (#Err(error)) {
+                recordMarketplaceFailure(reservation, buyer, "Failed to send ICP to seller. " # error # ". The protocol fee of " # Nat.toText(protocolFeeE8s) # " e8s was not sent to the Treasury either");
+            };
         };
         return #Ok(getNextMainerMarketplaceTransactionId());
+    };
+
+    // The cap of disburseIncomingFundsToTreasury is 10 ICP, which a sale above 100 ICP exceeds
+    transient let MAX_MARKETPLACE_FEE_E8S : Nat = 100 * 100_000_000;
+    transient let FEE_STAYED_MESSAGE : Text = "Failed to send the protocol fee to the Treasury. ";
+
+    // The fee pays for its own transfer. The sale doesn't wait for it.
+    private func startMarketplaceFeeTransfer(reservation : Types.MainerMarketplaceListing, buyer : Principal, protocolFeeE8s : Nat, paymentBlock : Nat) : async* () {
+        if (protocolFeeE8s <= ICP_LEDGER_FEE_E8S) {
+            return;
+        };
+        let details : Text = Nat.toText(protocolFeeE8s) # " e8s of the sale with payment block " # Nat.toText(paymentBlock);
+        if (not DISBURSE_FUNDS_TO_TREASURY) {
+            recordMarketplaceFailure(reservation, buyer, FEE_STAYED_MESSAGE # "Disbursing to the treasury is off: " # details);
+            return;
+        };
+        if (protocolFeeE8s > MAX_MARKETPLACE_FEE_E8S) {
+            recordMarketplaceFailure(reservation, buyer, FEE_STAYED_MESSAGE # "It is above the cap: " # details);
+            return;
+        };
+        // Recorded up front and deleted on success. A stopping canister refuses its own calls,
+        // so nothing else would show a fee that stayed behind when an upgrade starts right now.
+        let pending = putMarketplaceFailure(reservation, buyer, "The protocol fee is on its way to the Treasury. If this entry stays, check the ledger: " # details);
+        try {
+            ignore sendMarketplaceFee(pending, protocolFeeE8s - ICP_LEDGER_FEE_E8S, paymentBlock);
+        } catch (e) {
+            ignore putMainerTransferFailure({ pending with failureReason = FEE_STAYED_MESSAGE # Error.message(e) # ": " # details });
+        };
+    };
+
+    private func sendMarketplaceFee(pending : Types.MainerTransferFailure, amountE8s : Nat, paymentBlock : Nat) : async () {
+        try {
+            switch (await* payFromMarketplace(Principal.fromText(TREASURY_CANISTER_ID), amountE8s, "fee", paymentBlock)) {
+                case (#Err(error)) {
+                    ignore putMainerTransferFailure({ pending with failureReason = FEE_STAYED_MESSAGE # error });
+                };
+                case (#Ok(blockIndex)) {
+                    marketplaceMainerTransferFailuresStorage.delete(pending.transactionId);
+                    await notifyTreasury(Nat64.fromNat(blockIndex), amountE8s);
+                };
+            };
+        } catch (e) {
+            D.print("GameState: sendMarketplaceFee - " # Error.message(e));
+        };
     };
 
     // Marketplace functionality to sell and buy mAIners
@@ -10203,12 +10259,12 @@ persistent actor class GameStateCanister() = this {
 
     // A self-call that GameState answers promptly; the Treasury call inside is bounded, so a Treasury
     // that never answers can't keep GameState from stopping for more than its timeout
-    private func notifyTreasuryOfCyclesSale(blockIndex : Nat64, amountE8s : Nat) : async () {
+    private func notifyTreasury(blockIndex : Nat64, amountE8s : Nat) : async () {
         let Treasury_Actor : Types.TreasuryCanister_Actor = actor (TREASURY_CANISTER_ID);
         try {
             ignore await (with timeout = 300) Treasury_Actor.notifyDisbursement({ transactionId = blockIndex; disbursementAmount = amountE8s });
         } catch (e) {
-            D.print("GameState: notifyTreasuryOfCyclesSale - Failed to notify treasury canister: " # Error.message(e));
+            D.print("GameState: notifyTreasury - Failed to notify treasury canister: " # Error.message(e));
         };
     };
 
@@ -10224,7 +10280,7 @@ persistent actor class GameStateCanister() = this {
             case (#Ok(blockIndex)) {
                 // Not awaited, so the buyer never waits on the Treasury
                 try {
-                    ignore notifyTreasuryOfCyclesSale(blockIndex, amountE8s);
+                    ignore notifyTreasury(blockIndex, amountE8s);
                 } catch (e) {
                     D.print("GameState: payTreasuryFromCyclesSales - Failed to notify treasury canister: " # Error.message(e));
                 };

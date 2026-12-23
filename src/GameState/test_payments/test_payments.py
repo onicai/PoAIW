@@ -5,7 +5,7 @@ This suite runs on an icp-cli local network, which has the ICP ledger, the CMC a
 It installs the GameState of the last release first and upgrades it to the new build, as on prd.
 
 `make test-payments` runs it, and test_payment_once.py after it. It needs in $WASM_DIR:
-  game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm: the new build
+  game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm, funnai_treasury_canister.wasm: the new build
   released/game_state_canister.wasm and .did: the release to upgrade from
   icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
   mainer_creator_stub.wasm: MainerCreatorStub.mo
@@ -43,6 +43,8 @@ RUNNING = "This mAIner is being bought right now"
 CREATING = "This mAIner is being created right now"
 RESERVATION_SECONDS = 120
 SELLER_AMOUNT = PRICE * 90 // 100 - FEE  # the protocol keeps 10%
+FEE_ON_ITS_WAY = "The protocol fee is on its way to the Treasury"
+FEE_STAYED = "Failed to send the protocol fee to the Treasury"
 
 
 def icp(*args: str) -> str:
@@ -203,6 +205,14 @@ def net() -> SimpleNamespace:
         n.mainers[name] = SimpleNamespace(address=address, timestamp=i + 1)
         ok(call(n.game_state, "addMainerAgentCanister", f"(record {{ {mainer_fields(address, ids[owner], i + 1)} }})", n.registrar))
 
+    # As on prd: fees go to the Treasury, which keeps them in ICP
+    n.treasury = create_canister("5t")
+    install(n.treasury, "funnai_treasury_canister.wasm", "--mode", "install")
+    ok(call(n.treasury, "setMasterCanisterId", f'("{n.game_state}")'))
+    assert "false" in ok(call(n.treasury, "toggleConvertIcpToFunnaiFlagAdmin"))
+    ok(call(n.game_state, "setTreasuryCanisterId", f'("{n.treasury}")'))
+    assert "true" in ok(call(n.game_state, "toggleDisburseFundsToTreasuryFlagAdmin"))
+
     ok(call(n.game_state, "setProtocolCyclesBalanceBuffer", "(0 : nat)"))
     ok(call(n.game_state, "setIcpForShareAgentAdmin", "(1 : nat64)"))
     ok(call(n.game_state, "setIcpForWhitelistShareAgentAdmin", "(1 : nat64)"))
@@ -273,11 +283,11 @@ def use_stub_as_share_service(net: SimpleNamespace) -> None:
     ok(call(net.game_state, "addOfficialCanister", f'(record {{ address = "{net.creator}"; subnet = ""; canisterType = variant {{ MainerAgent = variant {{ ShareService }} }} }})'))
 
 
-def list_mainer(net: SimpleNamespace, mainer: str, identity: str = SELLER) -> str:
+def list_mainer(net: SimpleNamespace, mainer: str, identity: str = SELLER, price: int = PRICE) -> str:
     return call(
         net.game_state,
         "icrc37_approve_tokens",
-        f"(vec {{ record {{ token_id = {PRICE} : nat; approval_info = record {{ spender = {net.account}; from_subaccount = null; expires_at = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }} }})",
+        f"(vec {{ record {{ token_id = {price} : nat; approval_info = record {{ spender = {net.account}; from_subaccount = null; expires_at = null; created_at_time = null; memo = {text_memo(net.mainers[mainer].address)} }} }} }})",
         identity,
     )
 
@@ -320,6 +330,12 @@ def failures(net: SimpleNamespace) -> list[str]:
     answer = call(net.game_state, "getMainerTransferFailuresAdmin", query=True)
     assert "Ok = vec" in answer, answer
     return re.findall(r'failureReason = "([^"]*)', answer)
+
+
+def settled_failures(net: SimpleNamespace) -> list[str]:
+    """The failures once no protocol fee is on its way any more"""
+    wait_until(lambda: not any(f.startswith(FEE_ON_ITS_WAY) for f in failures(net)))
+    return failures(net)
 
 
 def wait_until(condition: Callable[[], bool], seconds: int = 60) -> None:
@@ -392,7 +408,7 @@ def test__marketplace_open_and_the_purchase_block(net: SimpleNamespace) -> None:
     assert balance(net.ids[BUYER]) == buyer_before - PRICE - FEE
     assert balance(net.ids[SELLER]) == seller_before + SELLER_AMOUNT
     assert owns(net, "sold", BUYER) and not owns(net, "sold", SELLER)
-    assert not is_listed(net, "sold") and not failures(net)
+    assert not is_listed(net, "sold") and not settled_failures(net)
     assert_no_reservation(net, "sold")
 
     upgrade(net)
@@ -421,7 +437,7 @@ def test__failed_purchase(net: SimpleNamespace) -> None:
 
     ok(reserve(net, "traded"))
     approve(net.game_state, PRICE + FEE, BUYER)
-    before = balance(net.ids[BUYER])
+    before, treasury_before = balance(net.ids[BUYER]), balance(net.treasury)
     manage("stop", net.creator)
     try:
         refused(purchase(net, "traded"), "ICP refunded")
@@ -430,6 +446,7 @@ def test__failed_purchase(net: SimpleNamespace) -> None:
     assert balance(net.ids[BUYER]) == before - 2 * FEE
     assert owns(net, "traded", SELLER) and not owns(net, "traded", BUYER)
     assert is_listed(net, "traded") and not failures(net)
+    assert balance(net.treasury) == treasury_before
     assert_no_reservation(net, "traded")
 
 
@@ -465,7 +482,7 @@ def test__calls_during_a_purchase(net: SimpleNamespace, stub: None) -> None:
     assert balance(net.ids[SELLER]) == seller_before + SELLER_AMOUNT
     assert balance(net.ids[BUYER]) == buyer_before - PRICE - FEE
     assert owns(net, "traded", BUYER) and not owns(net, "traded", SELLER)
-    (failure,) = failures(net)
+    (failure,) = settled_failures(net)
     assert failure.startswith("revokeAdminRoleOnMainerCanister failed")
     assert_no_reservation(net, "traded")
 
@@ -478,6 +495,106 @@ def test__calls_during_a_purchase(net: SimpleNamespace, stub: None) -> None:
     ok(cancel_reservation(net, "traded", STRANGER))
     assert is_listed(net, "traded")
     ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
+
+
+# The protocol fee of a sale
+
+
+def sell(net: SimpleNamespace, price: int = PRICE) -> list[str]:
+    """Sell a mAIner to the other of the two players. Whatever happens to the fee, both get what they should.
+    Returns the failures that the sale added."""
+    seller, buyer = (SELLER, BUYER) if owns(net, "sold", SELLER) else (BUYER, SELLER)
+    known = settled_failures(net)
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(true)"))
+    ok(list_mainer(net, "sold", seller, price))
+    ok(reserve(net, "sold", buyer))
+    approve(net.game_state, price + FEE, buyer)
+    seller_before, buyer_before = balance(net.ids[seller]), balance(net.ids[buyer])
+    ok(purchase(net, "sold", buyer))
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
+    assert balance(net.ids[seller]) == seller_before + price * 90 // 100 - FEE
+    assert balance(net.ids[buyer]) == buyer_before - price - FEE
+    assert owns(net, "sold", buyer) and not owns(net, "sold", seller)
+    assert_no_reservation(net, "sold")
+    return [f for f in failures(net) if f not in known]
+
+
+def notified(net: SimpleNamespace, amount: int) -> bool:
+    return f"disbursementAmount = {amount:_}" in manage("logs", net.treasury)
+
+
+@pytest.mark.parametrize("price", [PRICE, 150 * ICP])
+def test__the_fee_goes_to_the_treasury(net: SimpleNamespace, price: int) -> None:
+    """Also a fee above 10 ICP. It pays for its own transfer, so the GameState is left with what it had."""
+    known = settled_failures(net)
+    game_state_before, treasury_before = balance(net.game_state), balance(net.treasury)
+    sell(net, price)
+    assert settled_failures(net) == known
+    assert balance(net.treasury) == treasury_before + price // 10 - FEE
+    assert balance(net.game_state) == game_state_before
+    wait_until(lambda: notified(net, price // 10 - FEE))
+
+
+def test__a_treasury_that_does_not_answer(net: SimpleNamespace) -> None:
+    """It has the ICP, and misses only the notification"""
+    known, treasury_before = settled_failures(net), balance(net.treasury)
+    manage("stop", net.treasury)
+    try:
+        sell(net)
+        assert settled_failures(net) == known
+    finally:
+        manage("start", net.treasury)
+    assert balance(net.treasury) == treasury_before + PRICE // 10 - FEE
+
+
+def assert_fee_stays(net: SimpleNamespace, price: int, reason: str) -> None:
+    game_state_before, treasury_before = balance(net.game_state), balance(net.treasury)
+    sell(net, price)
+    wait_until(lambda: any(reason in f for f in failures(net)))
+    (failure,) = [f for f in failures(net) if reason in f]
+    assert failure.startswith(FEE_STAYED) and str(price // 10) in failure
+    assert balance(net.game_state) == game_state_before + price // 10
+    assert balance(net.treasury) == treasury_before
+
+
+def test__a_fee_above_the_cap_stays(net: SimpleNamespace) -> None:
+    assert_fee_stays(net, 1001 * ICP, "It is above the cap")
+
+
+def test__disbursing_is_off(net: SimpleNamespace) -> None:
+    assert "false" in ok(call(net.game_state, "toggleDisburseFundsToTreasuryFlagAdmin"))
+    try:
+        assert_fee_stays(net, PRICE, "Disbursing to the treasury is off")
+    finally:
+        assert "true" in ok(call(net.game_state, "toggleDisburseFundsToTreasuryFlagAdmin"))
+
+
+def test__the_ledger_refuses_the_fee(net: SimpleNamespace) -> None:
+    """The ledger takes no fee for a transfer to its minting account, so it refuses one with a fee"""
+    minter = re.search(r'principal "([^"]+)"', call(ICP_LEDGER, "icrc1_minting_account", query=True)).group(1)
+    ok(call(net.game_state, "setTreasuryCanisterId", f'("{minter}")'))
+    game_state_before = balance(net.game_state)
+    try:
+        sell(net)
+        wait_until(lambda: any("BadFee" in f for f in failures(net)))
+    finally:
+        ok(call(net.game_state, "setTreasuryCanisterId", f'("{net.treasury}")'))
+    (failure,) = [f for f in failures(net) if "BadFee" in f]
+    assert failure.startswith(FEE_STAYED) and f"Not sent: {PRICE // 10 - FEE} e8s" in failure
+    assert balance(net.game_state) == game_state_before + PRICE // 10
+
+
+def test__the_transfer_of_the_fee_traps(net: SimpleNamespace) -> None:
+    """The entry that was made before the transfer stays"""
+    ok(call(net.game_state, "setTreasuryCanisterId", '("no principal")'))
+    game_state_before = balance(net.game_state)
+    try:
+        (failure,) = sell(net)
+        time.sleep(5)
+    finally:
+        ok(call(net.game_state, "setTreasuryCanisterId", f'("{net.treasury}")'))
+    assert failure in failures(net) and failure.startswith(FEE_ON_ITS_WAY) and str(PRICE // 10) in failure
+    assert balance(net.game_state) == game_state_before + PRICE // 10
 
 
 # The payment checks
