@@ -1,4 +1,4 @@
-"""Test that GameState redeems a payment once, also when calls with the same payment run at the same time
+"""Test that GameState redeems a payment once and pays its shares out, also when calls run at the same time
 
 `make test-payments` runs it after test_payments.py, `make test-payments PAYMENT_TESTS=test_payment_once.py` alone.
 It needs in $WASM_DIR: game_state_canister.wasm and .did, mainer_canister.wasm and icrc1_ledger.wasm.gz.
@@ -7,6 +7,7 @@ With `pytest -s` it prints one line per case, with the cycles measured from the 
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -21,6 +22,7 @@ from test_payments import (
     BUYER,
     CONFIG,
     ICP,
+    ICP_LEDGER,
     WASM_DIR,
     account,
     balance,
@@ -32,6 +34,7 @@ from test_payments import (
     install,
     mainer_fields,
     manage,
+    next_block,
     ok,
     refused,
     timestamps,
@@ -42,6 +45,7 @@ TOP_UP, TOP_UP_ANY, CREATE = "topUpCyclesForMainerAgent", "topUpCyclesForAnyMain
 TOP_UP_FUNNAI, CREATE_WHITELISTED = "topUpCyclesForMainerAgentWithFunnai", "whitelistCreateUserMainerAgent"
 ALREADY_REDEEMED = "Already redeem"
 MAINER_CONFIG = {"mainerAgentCanisterType": {"ShareAgent": None}, "selectedLLM": [], "cyclesForMainer": 0, "subnetCtrl": "", "subnetLlm": ""}
+TEAM_WALLET = "5d9bb4f164022de0933d3b45eaf33f1902e9578a2f330a1301d531c42bebf783"
 OWN_CYCLES, MINTED_CYCLES = 0, 10_000  # buffers in trillion cycles: the balance of GameState is above or below it
 
 Request = tuple[str, dict]
@@ -288,3 +292,48 @@ def test__funnai_top_ups(net: SimpleNamespace) -> None:
     assert_one_ok(result, 10)
     assert result.received < 1.5 * first.received and result.lost < 1.5 * first.received
     assert_redeemed(net, r)
+
+
+@pytest.fixture(scope="module")
+def disbursing(net: SimpleNamespace) -> SimpleNamespace:
+    """As on prd, GameState sends 10% of a payment to the Treasury and 90% to the team"""
+    n = new_game_state("20t", net.mainer)
+    set_buffer(n, OWN_CYCLES)
+    transfer(account(n.game_state), ICP, ADMIN)  # for the ledger fees
+    n.treasury = create_canister("1t")
+    ok(call(n.game_state, "setTreasuryCanisterId", f'("{n.treasury}")'))
+    assert "true" in ok(call(n.game_state, "toggleDisburseFundsToTreasuryFlagAdmin"))
+    assert "true" in ok(call(n.game_state, "toggleDisburseFundsToTeamFlagAdmin"))
+    return n
+
+
+def shares_paid(net: SimpleNamespace) -> tuple[int, int]:
+    """What the Treasury and the team have received"""
+    wallet = re.sub("(..)", r"\\\1", TEAM_WALLET)
+    team = call(ICP_LEDGER, "account_balance", f'(record {{ account = blob "{wallet}" }})', query=True)
+    return balance(net.treasury), int(re.search(r"e8s = (\d+)", team).group(1))
+
+
+@pytest.mark.parametrize(("method", "amount", "calls"), [(TOP_UP, ICP // 10, 1), (CREATE, ICP, 1), (TOP_UP, ICP // 10, 10)])
+def test__the_shares_of_equal_payments(disbursing: SimpleNamespace, method: str, amount: int, calls: int) -> None:
+    """The ICP ledger refuses a second equal transfer to the team at the same ledger time, unless its memo differs"""
+    net = disbursing
+    blocks = [pay(net, amount) for _ in range(calls)]
+    treasury, team = shares_paid(net)
+    first_payout = next_block()
+    result = redeem(net, [redemption(net, method, block) for block in blocks])
+    assert len(result.ok) == calls, result
+
+    # GameState does not wait for the payouts
+    expected = (calls * amount // 10, calls * amount * 9 // 10)
+    deadline = time.monotonic() + 30
+    while True:
+        now = shares_paid(net)
+        paid = (now[0] - treasury, now[1] - team)
+        if paid == expected or time.monotonic() > deadline:
+            break
+        time.sleep(0.5)
+    assert paid == expected
+
+    payouts = call(ICP_LEDGER, "query_blocks", f"(record {{ start = {first_payout} : nat64; length = 100 : nat64 }})", query=True)
+    assert set(blocks) <= {int(memo) for memo in re.findall(r"\bmemo = (\d+)", payouts)}
