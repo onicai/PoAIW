@@ -9485,6 +9485,9 @@ persistent actor class GameStateCanister() = this {
 
     // The cap of disburseIncomingFundsToTreasury is 10 ICP, which a sale above 100 ICP exceeds
     transient let MAX_MARKETPLACE_FEE_E8S : Nat = 100 * 100_000_000;
+    // While its conversion is on, the Treasury swaps a notified amount to FUNNAI in one trade. So it gets no
+    // notification of more than the 10 ICP that top-ups can bring: a larger fee starts no swap.
+    transient let MAX_NOTIFIED_FEE_E8S : Nat = 10 * 100_000_000;
     transient let FEE_STAYED_MESSAGE : Text = "Failed to send the protocol fee to the Treasury. ";
 
     // The fee pays for its own transfer. The sale doesn't wait for it.
@@ -9519,7 +9522,9 @@ persistent actor class GameStateCanister() = this {
                 };
                 case (#Ok(blockIndex)) {
                     marketplaceMainerTransferFailuresStorage.delete(pending.transactionId);
-                    await notifyTreasury(Nat64.fromNat(blockIndex), amountE8s);
+                    if (amountE8s <= MAX_NOTIFIED_FEE_E8S) {
+                        await notifyTreasury(Nat64.fromNat(blockIndex), amountE8s);
+                    };
                 };
             };
         } catch (e) {

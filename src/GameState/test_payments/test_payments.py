@@ -525,14 +525,18 @@ def notified(net: SimpleNamespace, amount: int) -> bool:
 
 @pytest.mark.parametrize("price", [PRICE, 150 * ICP])
 def test__the_fee_goes_to_the_treasury(net: SimpleNamespace, price: int) -> None:
-    """Also a fee above 10 ICP. It pays for its own transfer, so the GameState is left with what it had."""
+    """It pays for its own transfer, so the GameState is left with what it had. A fee above 10 ICP comes without a notification."""
     known = settled_failures(net)
     game_state_before, treasury_before = balance(net.game_state), balance(net.treasury)
     sell(net, price)
     assert settled_failures(net) == known
     assert balance(net.treasury) == treasury_before + price // 10 - FEE
     assert balance(net.game_state) == game_state_before
-    wait_until(lambda: notified(net, price // 10 - FEE))
+    if price // 10 <= 10 * ICP:
+        wait_until(lambda: notified(net, price // 10 - FEE))
+    else:
+        time.sleep(5)
+        assert not notified(net, price // 10 - FEE)
 
 
 def test__a_treasury_that_does_not_answer(net: SimpleNamespace) -> None:
