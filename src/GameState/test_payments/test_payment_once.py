@@ -37,6 +37,7 @@ from test_payments import (
     next_block,
     ok,
     refused,
+    set_minimum_top_up,
     timestamps,
     transfer,
     wait_until,
@@ -258,10 +259,25 @@ def test__a_failed_delivery(net: SimpleNamespace, once: SimpleNamespace, method:
     assert_redeemed(net, r)
 
 
+def test__a_small_top_up_of_a_mainer_that_does_not_answer(net: SimpleNamespace) -> None:
+    """It gets what was paid for, not the 100 B cycles that wake a frozen mAIner"""
+    set_buffer(net, OWN_CYCLES)
+    set_minimum_top_up(net, ICP // 100)
+    manage("stop", net.mainer)
+    try:
+        result = redeem(net, [redemption(net, TOP_UP, pay(net, ICP // 100))])
+    finally:
+        manage("start", net.mainer)
+        set_minimum_top_up(net, ICP // 10)
+    assert_one_ok(result, 1)
+    assert 0 < result.received < 60_000_000_000
+
+
 def test__a_refused_transfer(net: SimpleNamespace) -> None:
     """Nothing moved, so the player can use the payment again without an admin"""
     n = new_game_state("10t", net.mainer)
     set_buffer(n, MINTED_CYCLES)
+    set_minimum_top_up(n, 0)
     r = redemption(n, TOP_UP, pay(n, 30_000))  # GameState keeps 10%, which is less than the ledger fee to convert the rest
     result = redeem(n, [r])
     assert "InsufficientFunds" in str(result.err), result

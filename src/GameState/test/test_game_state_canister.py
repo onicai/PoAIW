@@ -3105,8 +3105,9 @@ def test__runAutoTopupAdmin_tops_up(network: str) -> None:
         ("getFailedTeamPayoutsAdmin", "()"),
         ("closeFailedTeamPayoutAdmin", '(record { paymentTransactionBlockId = 1 : nat64; note = "" })'),
         ("getClosedPayoutsAdmin", "()"),
+        ("setMinimumMainerTopUpAdmin", "(0 : nat)"),
         ("closeMainerTransferFailureAdmin", '(record { transactionId = 1 : nat; note = "" })'),
     ],
 )
-def test__failed_payouts_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
+def test__payouts_and_minimum_top_up_anonymous(network: str, identity_anonymous: dict, method: str, argument: str) -> None:
     assert call(method, argument, network) == "(variant { Err = variant { Unauthorized } })"
