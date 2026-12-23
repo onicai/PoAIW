@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-from test_payment_once import TOP_UP, new_game_state, pay, redeem, redemption, set_buffer
+from test_payment_once import CREATE, TOP_UP, new_game_state, pay, redeem, redemption, set_buffer
 from test_payments import (
     ADMIN,
     BUYER,
@@ -133,6 +133,12 @@ def resolve(net: SimpleNamespace, ids: list[int], is_paid: bool) -> str:
     return call(net.game_state, "resolveUnpaidRewardsAdmin", f'(record {{ ids = vec {{ {listed} }}; isPaid = {str(is_paid).lower()}; note = "checked" }})')
 
 
+def closed_payouts(net: SimpleNamespace) -> str:
+    answer = call(net.game_state, "getClosedPayoutsAdmin", query=True)
+    assert "Ok = vec" in answer, answer  # not ok(): lastError can contain "Err"
+    return answer
+
+
 # Rewards
 
 
@@ -223,7 +229,7 @@ def test__a_refused_reward(net: SimpleNamespace) -> None:
     refused(resolve(net, waiting.ids[:1], True), "There is no unpaid reward")
     ok(resolve(net, waiting.ids[1:], False))
     upgrade(net)
-    closed = ok(call(net.game_state, "getClosedPayoutsAdmin", query=True))
+    closed = closed_payouts(net)
     assert closed.count("Reward = record") == 1 and f" id = {waiting.ids[0]} " in closed and 'note = "checked"' in closed
 
     assert send_unpaid(net) == 2
@@ -265,9 +271,9 @@ def test__a_failed_team_payout(net: SimpleNamespace) -> None:
     wait_until(lambda: balance(n.game_state) < before)
     wait_until(lambda: len(failed_payouts(n)) == 1)
 
-    # GameState has too few cycles for this top-up, which doesn't matter here
+    # A creation, because GameState has too few cycles for a top-up of this size
     big_block = pay(n, 112 * ICP)
-    redeem(n, [redemption(n, TOP_UP, big_block)])
+    assert len(redeem(n, [redemption(n, CREATE, big_block)]).ok) == 1
     wait_until(lambda: len(failed_payouts(n)) == 2)
     wait_until(lambda: "above the cap" in failed_payouts(n)[1][2])
     assert failed_payouts(n)[1][:2] == (big_block, 112 * ICP * 9 // 10)
@@ -279,5 +285,5 @@ def test__a_failed_team_payout(net: SimpleNamespace) -> None:
     ok(close_payout(n, refused_block))
     refused(close_payout(n, refused_block), "InvalidId")
     assert [p[0] for p in failed_payouts(n)] == [big_block]
-    closed = ok(call(n.game_state, "getClosedPayoutsAdmin", query=True))
+    closed = closed_payouts(n)
     assert "TeamPayout = record" in closed and str(refused_block) in closed and "sent by hand" in closed
