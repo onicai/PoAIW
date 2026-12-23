@@ -151,7 +151,7 @@ jobs:
       ICP_CLI_GITHUB_TOKEN: ${{ github.token }} # icp-cli downloads the local network from GitHub
       ICP_CLI_VERSION: "1.8.0"
       MOC_VERSION: "0.16.2" # the one of DFX_VERSION
-      UPGRADE_FROM: release-26 # the GameState release on prd
+      UPGRADE_FROM: release-27 # the GameState release on prd
       WASM_DIR: ${{ github.workspace }}/wasms
     steps:
       - name: checkout
