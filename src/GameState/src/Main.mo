@@ -8528,17 +8528,13 @@ persistent actor class GameStateCanister() = this {
         return rewardCounter;
     };
 
-    private func isInResendWindow(sentAt : Nat64) : Bool {
-        Nat64.fromNat(Int.abs(Time.now())) < sentAt + REWARD_RESEND_WINDOW_NS;
-    };
-
     private func canSendReward(reward : Types.UnpaidReward) : Bool {
         if (rewardsInFlight.get(reward.id) != null) {
             return false;
         };
         switch (reward.sentAt) {
             case (null) { true };
-            case (?sentAt) { isInResendWindow(sentAt) };
+            case (?sentAt) { Nat64.fromNat(Int.abs(Time.now())) < sentAt + REWARD_RESEND_WINDOW_NS };
         };
     };
 
@@ -8601,7 +8597,7 @@ persistent actor class GameStateCanister() = this {
 
     private func getRewardsToRetry() : [Nat] {
         let rewards = Array.sort(Array.filter(Iter.toArray(unpaidRewards.vals()), canSendReward), compareRewards);
-        return Array.tabulate<Nat>(Nat.min(rewards.size(), MAX_REWARD_RETRIES), func(i) { rewards[i].id });
+        return Array.map<Types.UnpaidReward, Nat>(Array.take(rewards, MAX_REWARD_RETRIES), func(r) { r.id });
     };
 
     public query (msg) func getUnpaidRewardsAdmin() : async Types.UnpaidRewardsResult {
@@ -8609,7 +8605,7 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Unauthorized);
         };
         let rewards = Array.sort(Iter.toArray(unpaidRewards.vals()), compareRewards);
-        return #Ok({ total = rewards.size(); rewards = Array.subArray(rewards, 0, Nat.min(rewards.size(), MAX_LISTED_REWARDS)) });
+        return #Ok({ total = rewards.size(); rewards = Array.take(rewards, MAX_LISTED_REWARDS) });
     };
 
     // Also happens each time a challenge closes. Rewards that may have been paid more than 23 hours ago are left out.
@@ -8636,13 +8632,8 @@ persistent actor class GameStateCanister() = this {
                     if (rewardsInFlight.get(id) != null) {
                         return #Err(#Other("Reward " # Nat.toText(id) # " is being sent right now"));
                     };
-                    switch (reward.sentAt) {
-                        case (?sentAt) {
-                            if (not input.isPaid and isInResendWindow(sentAt)) {
-                                return #Err(#Other("Reward " # Nat.toText(id) # " can still be sent safely with sendUnpaidRewardsAdmin"));
-                            };
-                        };
-                        case (null) {};
+                    if (not input.isPaid and reward.sentAt != null and canSendReward(reward)) {
+                        return #Err(#Other("Reward " # Nat.toText(id) # " can still be sent safely with sendUnpaidRewardsAdmin"));
                     };
                 };
             };
@@ -8663,45 +8654,20 @@ persistent actor class GameStateCanister() = this {
         return #Ok({ auth = "You resolved " # Nat.toText(input.ids.size()) # " unpaid rewards" });
     };
 
-    // Helper function to distribute rewards to the winners and participants of a challenge
-    private func distributeRewardForChallenge(challengeWinnerDeclaration : Types.ChallengeWinnerDeclaration) : async* Bool {
-        /* challengeWinnerDeclaration looks like:
-            public type ChallengeWinnerDeclaration = {
-                challengeId : Text;
-                finalizedTimestamp : Nat64;
-                winner : ChallengeParticipantEntry;
-                secondPlace : ChallengeParticipantEntry;
-                thirdPlace : ChallengeParticipantEntry;
-                participants : List.List<ChallengeParticipantEntry>;
-            };
-            public type ChallengeParticipantEntry = {
-                submissionId : Text;
-                submittedBy : Principal;
-                ownedBy : Principal;
-                result : ChallengeParticipationResult;
-                reward : ChallengeWinnerReward;
-            };
-        */
-        // Record every reward before the first one is sent
+    // Records every reward of a challenge before the first one is sent. Returns what to send: these, then earlier unpaid ones.
+    private func recordRewardsForChallenge(challengeWinnerDeclaration : Types.ChallengeWinnerDeclaration) : [Nat] {
+        let earlierRewards : [Nat] = getRewardsToRetry();
         let newRewards = Buffer.Buffer<Nat>(0);
         func record(participantEntry : Types.ChallengeParticipantEntry) {
             if (participantEntry.reward.amount > 0) {
                 newRewards.add(recordReward(challengeWinnerDeclaration.challengeId, participantEntry));
             };
         };
-        let earlierRewards : [Nat] = getRewardsToRetry();
         record(challengeWinnerDeclaration.winner);
         record(challengeWinnerDeclaration.secondPlace);
         record(challengeWinnerDeclaration.thirdPlace);
         List.iterate(challengeWinnerDeclaration.participants, record);
-        try {
-            ignore await* startRewards(Buffer.toArray(newRewards));
-            ignore await* startRewards(earlierRewards);
-        } catch (e) {
-            D.print("GameState: distributeRewardForChallenge - " # Error.message(e));
-        };
-
-        return true;
+        return Array.append<Nat>(Buffer.toArray(newRewards), earlierRewards);
     };
 
     // Helper function to finalize an open challenge (close, declare winner, distribute reward)
@@ -8721,25 +8687,17 @@ persistent actor class GameStateCanister() = this {
                     case (?challengeWinnerDeclaration) {
                         D.print("GameState: finalizeOpenChallenge - ranked and declared winner: " # debug_show(challengeWinnerDeclaration));
                         // Distribute reward to winners and participants
-                        let isDistributed : Bool = try {
-                            await* distributeRewardForChallenge(challengeWinnerDeclaration);
+                        try {
+                            ignore await* startRewards(recordRewardsForChallenge(challengeWinnerDeclaration));
                         } catch (e) {
                             D.print("GameState: finalizeOpenChallenge - " # Error.message(e));
-                            false;
                         };
-                        switch (isDistributed) {
-                            case (false) {
-                                return false;
-                            };
-                            case (true) {
-                                ignore increaseTotalProtocolCyclesBurnt(CYCLES_BURNT_WINNER_DECLARATION);
-                                if (List.size<Types.Challenge>(archivedChallenges) >= THRESHOLD_ARCHIVE_CLOSED_CHALLENGES / 10) {
-                                    // If the archived challenges storage is getting too big, migrate them to another canister and remove related data
-                                    ignore migrateArchivedChallenges();
-                                };
-                                return true;
-                            };
+                        ignore increaseTotalProtocolCyclesBurnt(CYCLES_BURNT_WINNER_DECLARATION);
+                        if (List.size<Types.Challenge>(archivedChallenges) >= THRESHOLD_ARCHIVE_CLOSED_CHALLENGES / 10) {
+                            // If the archived challenges storage is getting too big, migrate them to another canister and remove related data
+                            ignore migrateArchivedChallenges();
                         };
+                        return true;
                     };
                 };
             };
@@ -9514,10 +9472,10 @@ persistent actor class GameStateCanister() = this {
             switch (await* transferOnce(func() : async* TokenLedger.Result_3 { await ICP_LEDGER_ACTOR.icrc1_transfer(transferArg) })) {
                 case (#Done(blockIndex)) { #Ok(blockIndex) };
                 case (#Refused(error)) { #Err("Not sent: " # details # error) };
-                case (#Unknown(error)) { #Err("Unknown if sent, check the ledger: " # details # error) };
+                case (#Unknown(error)) { #Err(UNKNOWN_IF_SENT # details # error) };
             };
         } catch (e) {
-            #Err("Unknown if sent, check the ledger: " # details # Error.message(e));
+            #Err(UNKNOWN_IF_SENT # details # Error.message(e));
         };
     };
 

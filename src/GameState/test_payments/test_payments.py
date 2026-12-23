@@ -101,8 +101,8 @@ def text_hash(text: str) -> int:
     return x
 
 
-def balance(principal: str) -> int:
-    return int(re.search(r"\d+", call(ICP_LEDGER, "icrc1_balance_of", f"({account(principal)})", query=True)).group())
+def balance(principal: str, ledger: str = ICP_LEDGER) -> int:
+    return int(re.search(r"\d+", call(ledger, "icrc1_balance_of", f"({account(principal)})", query=True)).group())
 
 
 def next_block() -> int:

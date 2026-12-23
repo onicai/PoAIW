@@ -101,7 +101,7 @@ def close_challenge(net: SimpleNamespace) -> None:
 
 
 def funnai(net: SimpleNamespace) -> list[int]:
-    return [int(re.search(r"\d+", call(net.ledger, "icrc1_balance_of", f"({account(net.ids[owner])})", query=True)).group()) for owner in OWNERS]
+    return [balance(net.ids[owner], net.ledger) for owner in OWNERS]
 
 
 def paid(net: SimpleNamespace, before: list[int]) -> list[int]:
@@ -113,7 +113,8 @@ def unpaid(net: SimpleNamespace) -> SimpleNamespace:
     answers = []
 
     def settled() -> bool:
-        answers.append(ok(call(net.game_state, "getUnpaidRewardsAdmin", query=True)))
+        answers.append(call(net.game_state, "getUnpaidRewardsAdmin", query=True))
+        assert "Ok = record" in answers[-1], answers[-1]  # not ok(): lastError can contain "Err"
         return "No answer from the ledger yet" not in answers[-1] and 'lastError = ""' not in answers[-1]
 
     wait_until(settled)
@@ -234,7 +235,8 @@ def test__a_refused_reward(net: SimpleNamespace) -> None:
 
 
 def failed_payouts(net: SimpleNamespace) -> list[tuple[int, int, str]]:
-    answer = ok(call(net.game_state, "getFailedTeamPayoutsAdmin", query=True))
+    answer = call(net.game_state, "getFailedTeamPayoutsAdmin", query=True)
+    assert "Ok = vec" in answer, answer
     return list(zip(*(map(int, re.findall(rf"{f} = (\d+)", answer)) for f in ("paymentTransactionBlockId", "amountE8s")), re.findall(r'reason = "([^"]*)', answer)))
 
 
