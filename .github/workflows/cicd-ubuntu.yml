@@ -180,11 +180,11 @@ jobs:
         with:
           node-version: '22'
 
-      - name: install icp-cli and pytest
+      - name: install icp-cli, pytest and the agent
         run: |
           set -euo pipefail
           npm install -g "@icp-sdk/icp-cli@$ICP_CLI_VERSION"
-          pip install pytest
+          pip install pytest icp-py-core==2.3.1 'httpx[http2]'
 
       - name: build the stand-in for the mAInerCreator
         run: |
