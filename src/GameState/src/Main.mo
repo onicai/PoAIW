@@ -514,6 +514,7 @@ persistent actor class GameStateCanister() = this {
     // Recorded before each payout and removed once it is paid. A stopping canister refuses its own calls,
     // so nothing else would show a payout that was about to start when an upgrade begins.
     var failedTeamPayouts : [Types.FailedTeamPayout] = [];
+    transient let teamPayoutsInFlight : HashMap.HashMap<Nat64, ()> = HashMap.HashMap(0, Nat64.equal, func(block : Nat64) : Hash.Hash { Text.hash(Nat64.toText(block)) });
     var closedPayouts : List.List<Types.ClosedPayout> = List.nil<Types.ClosedPayout>();
 
     private func removeFailedTeamPayout(paymentTransactionBlockId : Nat64) {
@@ -545,6 +546,9 @@ persistent actor class GameStateCanister() = this {
         switch (Array.find<Types.FailedTeamPayout>(failedTeamPayouts, func(p) { p.paymentTransactionBlockId == input.paymentTransactionBlockId })) {
             case (null) { return #Err(#InvalidId); };
             case (?payout) {
+                if (teamPayoutsInFlight.get(input.paymentTransactionBlockId) != null) {
+                    return #Err(#Other("This payout is being sent right now"));
+                };
                 putClosedPayout(#TeamPayout(payout), msg.caller, input.note);
                 removeFailedTeamPayout(input.paymentTransactionBlockId);
                 return #Ok({ auth = "You closed the team payout of payment block " # Nat64.toText(input.paymentTransactionBlockId) });
@@ -574,10 +578,14 @@ persistent actor class GameStateCanister() = this {
             amount : TokenLedger.Tokens = { e8s : Nat64 = Nat64.fromNat(amountToDisburse); };
             to = TEAM_WALLET_ADDRESS;
         };
+        putFailedTeamPayout(paymentTransactionBlockId, amountToDisburse, "Being sent right now. Don't pay it by hand");
+        teamPayoutsInFlight.put(paymentTransactionBlockId, ());
         let transferResult : Types.IcpTransferResult = try {
             await transferToTeam(transferArgs, paymentTransactionBlockId);
         } catch (e) {
             #Err(#Other(UNKNOWN_IF_SENT # Error.message(e)));
+        } finally {
+            teamPayoutsInFlight.delete(paymentTransactionBlockId);
         };
         D.print("GameState: disburseIncomingFundsToTeam - transferResult: " # debug_show(transferResult));
 
