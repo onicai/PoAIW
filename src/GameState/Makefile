@@ -36,6 +36,8 @@ smoketest:
 	pytest -vv --exitfirst test/test_game_state_canister.py
 	dfx stop
 
+PAYMENT_TESTS ?= test_payments.py
+
 # The network gives ICP and cycles only to the identities that exist when it starts
 .PHONY: test-payments
 test-payments:
@@ -45,7 +47,7 @@ test-payments:
 	done && \
 	trap 'icp network stop' EXIT && \
 	icp network start -d && \
-	pytest -vv test_payments.py
+	pytest -vv $(PAYMENT_TESTS)
 
 ###########################################################################
 # Local builds

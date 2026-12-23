@@ -1,0 +1,52 @@
+name: payment-once
+
+on:
+  push:
+    branches:
+      - test/payment-redeemed-once
+
+permissions:
+  contents: read
+
+jobs:
+  payment-once:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ICP_CLI_GITHUB_TOKEN: ${{ github.token }} # icp-cli downloads the local network from GitHub
+      ICP_CLI_VERSION: "1.8.0"
+      RELEASE: release-25 # on prd
+      GAME_STATE_SHA256: de1706b826299beafaf31656b7b06070d0bd3ecab1a83f07b1b27aa7f851071c
+      WASM_DIR: ${{ github.workspace }}/wasms
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: download the released wasms
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE" --dir wasms --pattern 'game_state_canister.*' --pattern 'mainer_canister.wasm'
+          echo "$GAME_STATE_SHA256  wasms/game_state_canister.wasm" | sha256sum -c
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: install icp-cli, pytest and the agent
+        run: |
+          set -euo pipefail
+          npm install -g "@icp-sdk/icp-cli@$ICP_CLI_VERSION"
+          pip install pytest icp-py-core==2.3.1 'httpx[http2]'
+
+      - name: test that a payment is redeemed once
+        working-directory: src/GameState
+        env:
+          PYTEST_ADDOPTS: -s
+        run: make test-payments PAYMENT_TESTS=test_payment_once.py

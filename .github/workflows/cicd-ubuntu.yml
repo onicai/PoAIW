@@ -29,6 +29,7 @@ env:
 jobs:
   reproducible-build:
     name: reproducible-build ${{ matrix.canister }}
+    if: github.ref_name != 'test/payment-redeemed-once' # payment-once.yml tests the released wasm
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
