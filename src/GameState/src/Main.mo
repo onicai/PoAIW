@@ -265,12 +265,12 @@ persistent actor class GameStateCanister() = this {
     private func isLimitForCreatingMainerReached(mainerType : Types.MainerAgentCanisterType) : Bool {
         switch (mainerType) {
             case (#Own) {
-                if (getNumberMainerAgents(mainerType) > LIMIT_OWN_MAINERS) {
+                if (getNumberMainerAgents(mainerType) >= LIMIT_OWN_MAINERS) {
                     return true;
                 };
             };
             case (#ShareAgent) {
-                if (getNumberMainerAgents(mainerType) > LIMIT_SHARED_MAINERS) {
+                if (getNumberMainerAgents(mainerType) >= LIMIT_SHARED_MAINERS) {
                     return true;
                 };
             };
@@ -4890,8 +4890,34 @@ persistent actor class GameStateCanister() = this {
         return #Ok(CYCLES_BALANCE_THRESHOLD_FUNNAI_TOPUPS);
     };
 
+    // Whether ICP of a payment left this canister, or its cycles may be on their way to the mAIner
+    type PaymentProgress = { var fundsMoved : Bool };
+
+    // Redeem a verified ICP payment once. The block is recorded before any funds move, and that record is taken back
+    // only when nothing moved. After a later failure it stays: an admin checks what happened, removes it with
+    // removeRedeemedTransactionBlockAdmin, and completes the top-up or lets the player try again.
+    private func redeemPayment(
+        transactionEntry : Types.RedeemedTransactionBlock,
+        handleFunds : (Types.RedeemedTransactionBlock, PaymentProgress) -> async* Types.HandleIncomingFundsResult
+    ) : async* Types.HandleIncomingFundsResult {
+        if (not putRedeemedTransactionBlock(transactionEntry)) {
+            return #Err(#Other("Already redeemd this paymentTransactionBlockId " # debug_show(transactionEntry.paymentTransactionBlockId)));
+        };
+        let progress : PaymentProgress = { var fundsMoved = false };
+        try {
+            return await* handleFunds(transactionEntry, progress);
+        } catch (e) {
+            D.print("GameState: redeemPayment - failed for " # debug_show(transactionEntry) # ": " # Error.message(e));
+            return #Err(#Other("The payment could not be handled: " # Error.message(e)));
+        } finally {
+            if (not progress.fundsMoved) {
+                redeemedTransactionBlocksStorage.delete(Nat64.toNat(transactionEntry.paymentTransactionBlockId));
+            };
+        };
+    };
+
     // Decide on usage of incoming funds (e.g. for mAIner creation or top ups)
-    private func handleIncomingFunds(transactionEntry : Types.RedeemedTransactionBlock) : async Types.HandleIncomingFundsResult {
+    private func handleIncomingFunds(transactionEntry : Types.RedeemedTransactionBlock, progress : PaymentProgress) : async* Types.HandleIncomingFundsResult {
         D.print("GameState: handleIncomingFunds - transactionEntry: "# debug_show(transactionEntry));
         // Calculate cut for Protocol's operational expenses (in ICP)
         D.print("GameState: handleIncomingFunds - protocolOperationFeesCut: "# debug_show(protocolOperationFeesCut));
@@ -4960,6 +4986,7 @@ persistent actor class GameStateCanister() = this {
                 created_at_time : ?Nat64 = null;
                 amount : Nat = amountToConvert;
             };
+            progress.fundsMoved := true; // also when the answer of the ledger is lost
             let transferResult : TokenLedger.Result = await ICP_LEDGER_ACTOR.icrc1_transfer(transferArg);
             D.print("GameState: handleIncomingFunds - transferResult: "# debug_show(transferResult));
             switch (transferResult) {
@@ -5003,6 +5030,7 @@ persistent actor class GameStateCanister() = this {
                     };              
                 };
                 case (#Err(transferError)) {
+                    progress.fundsMoved := false;
                     D.print("GameState: handleIncomingFunds - transferResult #Err(transferError): "# debug_show(transferError));
                     return #Err(#Other("Error during ICP transfer: " # debug_show(transferError)));
                 };
@@ -5018,6 +5046,7 @@ persistent actor class GameStateCanister() = this {
             // Query the CMC for the current conversion rate
             let queryResult : CMC.IcpXdrConversionRateResponse = await CMC_ACTOR.get_icp_xdr_conversion_rate();
             D.print("GameState: handleIncomingFunds - no conversion necessary, queryResult: "# debug_show(queryResult));
+            progress.fundsMoved := true;
             // Extract the conversion rate
             let xdrPermyriadPerIcp = queryResult.data.xdr_permyriad_per_icp;
             D.print("GameState: handleIncomingFunds - no conversion necessary, xdrPermyriadPerIcp: "# debug_show(xdrPermyriadPerIcp));
@@ -5061,7 +5090,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
     
-    private func whitelistHandleIncomingFunds(transactionEntry : Types.RedeemedTransactionBlock) : async Types.HandleIncomingFundsResult {
+    private func whitelistHandleIncomingFunds(transactionEntry : Types.RedeemedTransactionBlock, progress : PaymentProgress) : async* Types.HandleIncomingFundsResult {
         D.print("GameState: whitelistHandleIncomingFunds - transactionEntry: "# debug_show(transactionEntry));
         // No protocol cut for whitelist funds
         var amountToKeep : Nat = 0;
@@ -5122,6 +5151,7 @@ persistent actor class GameStateCanister() = this {
                 created_at_time : ?Nat64 = null;
                 amount : Nat = amountToConvert;
             };
+            progress.fundsMoved := true; // also when the answer of the ledger is lost
             let transferResult : TokenLedger.Result = await ICP_LEDGER_ACTOR.icrc1_transfer(transferArg);
             D.print("GameState: whitelistHandleIncomingFunds - transferResult: "# debug_show(transferResult));
             switch (transferResult) {
@@ -5157,6 +5187,7 @@ persistent actor class GameStateCanister() = this {
                     };              
                 };
                 case (#Err(transferError)) {
+                    progress.fundsMoved := false;
                     D.print("GameState: whitelistHandleIncomingFunds - transferResult #Err(transferError): "# debug_show(transferError));
                     return #Err(#Other("Error during ICP transfer: " # debug_show(transferError)));
                 };
@@ -5172,6 +5203,7 @@ persistent actor class GameStateCanister() = this {
             // Query the CMC for the current conversion rate
             let queryResult : CMC.IcpXdrConversionRateResponse = await CMC_ACTOR.get_icp_xdr_conversion_rate();
             D.print("GameState: whitelistHandleIncomingFunds - no conversion necessary, queryResult: "# debug_show(queryResult));
+            progress.fundsMoved := true;
             // Extract the conversion rate
             let xdrPermyriadPerIcp = queryResult.data.xdr_permyriad_per_icp;
             D.print("GameState: whitelistHandleIncomingFunds - no conversion necessary, xdrPermyriadPerIcp: "# debug_show(xdrPermyriadPerIcp));
@@ -5196,7 +5228,7 @@ persistent actor class GameStateCanister() = this {
         };
     };
 
-    private func handleIncomingFunnai(transactionEntry : Types.RedeemedTransactionBlock) : async Types.HandleIncomingFundsResult {
+    private func handleIncomingFunnai(transactionEntry : Types.RedeemedTransactionBlock) : Types.HandleIncomingFundsResult {
         D.print("GameState: handleIncomingFunnai - transactionEntry: "# debug_show(transactionEntry));
         // Calculate cut for Protocol's operational expenses (in FUNNAI)
         D.print("GameState: handleIncomingFunnai - protocolOperationFeesCut: "# debug_show(protocolOperationFeesCut));
@@ -5680,7 +5712,11 @@ persistent actor class GameStateCanister() = this {
                         redeemedFor : Types.RedeemedForOptions = redeemedFor;
                         amount : Nat = amountPaid;
                     };
-                    handleResponse := await handleIncomingFunds(transactionEntry);
+                    handleResponse := try {
+                        await* redeemPayment(transactionEntry, handleIncomingFunds);
+                    } catch (e) {
+                        #Err(#Other("The payment could not be handled: " # Error.message(e)));
+                    };
                 };
             };
         };
@@ -5688,7 +5724,7 @@ persistent actor class GameStateCanister() = this {
 
         switch (handleResponse) {
             case (#Err(error)) {
-                return #Err(#FailedOperation);
+                return #Err(error);
             };
             case (#Ok(handleResult)) {
                 let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
@@ -5720,16 +5756,9 @@ persistent actor class GameStateCanister() = this {
                 switch (putUserMainerAgent(canisterEntry)) {
                     case (true) {
                         D.print("GameState: createUserMainerAgent - putUserMainerAgent: true");
-                        // Track redeemed transaction blocks to ensure no double spending
-                        switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                            case (false) {
-                                D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: false");
-                            };
-                            case (true) {
-                                // continue
-                                D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: true");
-                            };
-                        };
+                        // redeemPayment recorded a real payment; this records the block that an admin gave without one
+                        let isRecordedNow : Bool = putRedeemedTransactionBlock(newTransactionEntry);
+                        D.print("GameState: createUserMainerAgent - putRedeemedTransactionBlock: " # debug_show(isRecordedNow));
                         return #Ok(canisterEntry);
                     };
                     case (false) {
@@ -5958,12 +5987,16 @@ persistent actor class GameStateCanister() = this {
                 } else {
                     let transactionEntry : Types.RedeemedTransactionBlock = {
                         paymentTransactionBlockId : Nat64 = transactionToVerify;
-                        creationTimestamp : Nat64 = creationTimestamp;
+                        creationTimestamp : Nat64 = mainerCreationInput.creationTimestamp; // Original timestamp (from Unlocked mAIner entry)
                         redeemedBy : Principal = caller;
                         redeemedFor : Types.RedeemedForOptions = redeemedFor;
                         amount : Nat = amountPaid;
                     };
-                    handleResponse := await whitelistHandleIncomingFunds(transactionEntry);
+                    handleResponse := try {
+                        await* redeemPayment(transactionEntry, whitelistHandleIncomingFunds);
+                    } catch (e) {
+                        #Err(#Other("The payment could not be handled: " # Error.message(e)));
+                    };
                 };
             };
         };
@@ -5971,7 +6004,7 @@ persistent actor class GameStateCanister() = this {
 
         switch (handleResponse) {
             case (#Err(error)) {
-                return #Err(#FailedOperation);
+                return #Err(error);
             };
             case (#Ok(handleResult)) {
                 let mainerSubnets = getMainerSubnets(mainerConfig.mainerAgentCanisterType); // the subnet where the mAIner Controller will be created
@@ -6003,16 +6036,9 @@ persistent actor class GameStateCanister() = this {
                 switch (putUserMainerAgent(canisterEntry)) {
                     case (true) {
                         D.print("GameState: whitelistCreateUserMainerAgent - putUserMainerAgent: true");
-                        // Track redeemed transaction blocks to ensure no double spending
-                        switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                            case (false) {
-                                D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: false");
-                            };
-                            case (true) {
-                                // continue
-                                D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: true");
-                            };
-                        };
+                        // redeemPayment recorded a real payment; this records the block that an admin gave without one
+                        let isRecordedNow : Bool = putRedeemedTransactionBlock(newTransactionEntry);
+                        D.print("GameState: whitelistCreateUserMainerAgent - putRedeemedTransactionBlock: " # debug_show(isRecordedNow));
                         return #Ok(canisterEntry);
                     };
                     case (false) {
@@ -7458,7 +7484,7 @@ persistent actor class GameStateCanister() = this {
     // Ungated top-up: any authenticated caller may top up any mAIner with ICP.
     // Gating is intentionally less restrictive than topUpCyclesForMainerAgent --
     // no ownership check, no owner-scoped lookup. Double-spend protection still
-    // applies via checkExistingTransactionBlock + putRedeemedTransactionBlock.
+    // applies via checkExistingTransactionBlock + redeemPayment.
     public shared (msg) func topUpCyclesForAnyMainerAgent(mainerTopUpInfo : Types.MainerAgentTopUpByAddressInput) : async Types.TopUpResult {
         if (Principal.isAnonymous(msg.caller)) {
             return #Err(#Unauthorized);
@@ -7513,9 +7539,8 @@ persistent actor class GameStateCanister() = this {
     };
 
     // Shared post-gate logic for top-up endpoints: verify the ICP payment,
-    // run handleIncomingFunds, deliver cycles to the mAIner (with an
-    // IC0.deposit_cycles fallback for frozen canisters), and record the
-    // redeemed transaction block. The caller is responsible for all gating
+    // redeem it once with redeemPayment, and deliver cycles to the mAIner (with an
+    // IC0.deposit_cycles fallback for frozen canisters). The caller is responsible for all gating
     // (anonymous, pause, double-spend, ownership, mAIner lookup, canisterType).
     private func processTopUpCyclesForMainer(input : Types.ProcessTopUpInput) : async Types.Result<Types.ProcessTopUpResult, Types.ApiError> {
         let { caller; paymentTransactionBlockId; mainerEntry } = input;
@@ -7560,12 +7585,16 @@ persistent actor class GameStateCanister() = this {
             redeemedFor : Types.RedeemedForOptions = redeemedFor;
             amount : Nat = amountPaid;
         };
-        let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunds(newTransactionEntry);
+        let handleResponse : Types.HandleIncomingFundsResult = try {
+            await* redeemPayment(newTransactionEntry, handleIncomingFunds);
+        } catch (e) {
+            #Err(#Other("The payment could not be handled: " # Error.message(e)));
+        };
         D.print("GameState: processTopUpCyclesForMainer - handleResponse: " # debug_show(handleResponse));
         switch (handleResponse) {
             case (#Err(error)) {
                 D.print("GameState: processTopUpCyclesForMainer - handleResponse FailedOperation: " # debug_show(error));
-                return #Err(#FailedOperation);
+                return #Err(error);
             };
             case (#Ok(handleResult)) {
                 D.print("GameState: processTopUpCyclesForMainer - handleResult: " # debug_show(handleResult));
@@ -7618,13 +7647,6 @@ persistent actor class GameStateCanister() = this {
                         };
                         case (#Ok(addCyclesResult)) {
                             D.print("GameState: processTopUpCyclesForMainer - addCyclesResult: " # debug_show(addCyclesResult));
-                            // Track redeemed transaction blocks to ensure no double spending
-                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                                case (false) { };
-                                case (true) {
-                                    // continue
-                                };
-                            };
                             return #Ok({
                                 mainerEntry = mainerEntry;
                                 cyclesAdded = handleResult.cyclesForMainer;
@@ -7740,12 +7762,16 @@ persistent actor class GameStateCanister() = this {
                             redeemedFor : Types.RedeemedForOptions = redeemedFor;
                             amount : Nat = amountPaid;
                         };
-                        let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunds(newTransactionEntry);
+                        let handleResponse : Types.HandleIncomingFundsResult = try {
+                            await* redeemPayment(newTransactionEntry, handleIncomingFunds);
+                        } catch (e) {
+                            #Err(#Other("The payment could not be handled: " # Error.message(e)));
+                        };
                         D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse: " # debug_show(handleResponse));
                         switch (handleResponse) {
                             case (#Err(error)) {
                                 D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResponse FailedOperation: " # debug_show(error));
-                                return #Err(#FailedOperation);
+                                return #Err(error);
                             };
                             case (#Ok(handleResult)) {
                                 D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - handleResult: " # debug_show(handleResult));
@@ -7798,13 +7824,6 @@ persistent actor class GameStateCanister() = this {
                                         };
                                         case (#Ok(addCyclesResult)) {
                                             D.print("GameState: completeTopUpCyclesForMainerAgentAdmin - addCyclesResult: " # debug_show(addCyclesResult));
-                                            // Track redeemed transaction blocks to ensure no double spending
-                                            switch (putRedeemedTransactionBlock(newTransactionEntry)) {
-                                                case (false) {};
-                                                case (true) {
-                                                    // continue
-                                                };
-                                            };
                                             return #Ok(userMainerEntry);
                                         };
                                     };
@@ -7921,15 +7940,20 @@ persistent actor class GameStateCanister() = this {
                             redeemedFor : Types.RedeemedForOptions = redeemedFor;
                             amount : Nat = amountPaid;
                         };
-                        let handleResponse : Types.HandleIncomingFundsResult = await handleIncomingFunnai(newTransactionEntry);
+                        let handleResponse : Types.HandleIncomingFundsResult = handleIncomingFunnai(newTransactionEntry);
                         D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse: " # debug_show(handleResponse));
                         switch (handleResponse) {
                             case (#Err(error)) {
                                 D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResponse FailedOperation: " # debug_show(error));
-                                return #Err(#FailedOperation);
+                                return #Err(error);
                             };
                             case (#Ok(handleResult)) {
                                 D.print("GameState: topUpCyclesForMainerAgentWithFunnai - handleResult: " # debug_show(handleResult));
+                                // Recorded before the cycles leave, and taken back when the mAIner did not accept them
+                                if (not putRedeemedFunnaiTransactionBlock(newTransactionEntry)) {
+                                    return #Err(#Other("Already redeemed this transaction block")); // no double spending
+                                };
+                                var areCyclesReturned : Bool = false;
                                 // Credit mAIner agent with cycles (the user paid for)
                                 try {
                                     let Mainer_Actor : Types.MainerAgentCtrlbCanister = actor (userMainerEntry.address);
@@ -7942,23 +7966,23 @@ persistent actor class GameStateCanister() = this {
                                     switch (addCyclesResponse) {
                                         case (#Err(error)) {
                                             D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResponse FailedOperation: " # debug_show(error));
+                                            areCyclesReturned := true;
                                             return #Err(#FailedOperation);
                                         };
                                         case (#Ok(addCyclesResult)) {
                                             D.print("GameState: topUpCyclesForMainerAgentWithFunnai - addCyclesResult: " # debug_show(addCyclesResult));
-                                            // Track redeemed FUNNAI transaction blocks to ensure no double spending
-                                            switch (putRedeemedFunnaiTransactionBlock(newTransactionEntry)) {
-                                                case (false) {};
-                                                case (true) {
-                                                    // continue
-                                                };
-                                            };
                                             return #Ok(userMainerEntry);
                                         };
                                     };
                                 } catch (e) {
+                                    // addCycles has no await, so a call that fails gives all cycles back
+                                    areCyclesReturned := true;
                                     D.print("GameState: topUpCyclesForMainerAgentWithFunnai - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e));      
                                     return #Err(#Other("GameState: topUpCyclesForMainerAgentWithFunnai - Failed to credit cycles to mAIner: " # debug_show(mainerTopUpInfo) # Error.message(e)));
+                                } finally {
+                                    if (areCyclesReturned) {
+                                        redeemedFunnaiTransactionBlocksStorage.delete(Nat64.toNat(newTransactionEntry.paymentTransactionBlockId));
+                                    };
                                 };
                             };
                         };                       

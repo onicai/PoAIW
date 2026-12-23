@@ -4,7 +4,7 @@ The smoke tests in ../test run on a dfx network without an ICP ledger, so they c
 This suite runs on an icp-cli local network, which has the ICP ledger, the CMC and the cycles ledger.
 It installs the GameState of the last release first and upgrades it to the new build, as on prd.
 
-`make test-payments` runs it. It needs in $WASM_DIR:
+`make test-payments` runs it, and test_payment_once.py after it. It needs in $WASM_DIR:
   game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm: the new build
   released/game_state_canister.wasm and .did: the release to upgrade from
   icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
@@ -135,6 +135,22 @@ def upgrade(net: SimpleNamespace) -> None:
     manage("stop", net.game_state)
     install(net.game_state, "game_state_canister.wasm", "--mode", "upgrade", "--wasm-memory-persistence", "keep")
     manage("start", net.game_state)
+
+
+def funnai_ledger(game_state: str, owners: list[str]) -> str:
+    """A FUNNAI ledger with 100 FUNNAI for each owner, and GameState open for FUNNAI top-ups"""
+    ledger = create_canister("5t")
+    balances = "; ".join(f"record {{ {account(owner)}; {100 * ICP} : nat }}" for owner in owners)
+    init = (
+        f'(variant {{ Init = record {{ decimals = opt (8 : nat8); token_symbol = "FUNNAI"; token_name = "FUNNAI"; transfer_fee = 1 : nat; metadata = vec {{}}; '
+        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {account(game_state)}; initial_balances = vec {{ {balances} }}; "
+        f'archive_options = record {{ num_blocks_to_archive = 1000 : nat64; trigger_threshold = 2000 : nat64; controller_id = principal "{game_state}" }} }} }})'
+    )
+    install(ledger, "icrc1_ledger.wasm.gz", "--mode", "install", "--args", init)
+    ok(call(game_state, "setTokenLedgerCanisterId", f'("{ledger}")'))
+    ok(call(game_state, "setCyclesBalanceThresholdFunnaiTopups", "(0 : nat)"))
+    ok(call(game_state, "setFunnaiCyclesPrice", "(100_000_000_000 : nat)"))
+    return ledger
 
 
 CONFIG = 'record { mainerAgentCanisterType = variant { ShareAgent }; selectedLLM = null; cyclesForMainer = 0 : nat; subnetCtrl = ""; subnetLlm = "" }'
@@ -506,6 +522,32 @@ def test__create_mainer(net: SimpleNamespace) -> None:
     refused(create_mainer(net, BUYER, block), ALREADY_REDEEMED)
 
 
+def test__the_limit_of_mainers(net: SimpleNamespace) -> None:
+    """At the limit no mAIner can be paid or unlocked. The payment stays good for when there is room again."""
+    share_agent, own = "mainerType = variant { ShareAgent }", "mainerType = variant { Own }"
+
+    def set_limit(mainer_type: str, limit: int) -> None:
+        ok(call(net.game_state, "setLimitForCreatingMainerAdmin", f"(record {{ {mainer_type}; newLimit = {limit} : nat }})"))
+
+    def unlock(config: str) -> str:
+        return call(net.game_state, "unlockUserMainerAgent", f'(record {{ paymentTransactionBlockId = 0 : nat64; owner = opt principal "{net.ids[BUYER]}"; mainerConfig = {config} }})')
+
+    count = ok_nat(call(net.game_state, "getNumberMainerAgentsAdmin", f"(record {{ {share_agent} }})", query=True))
+    block = transfer(net.account, ICP, BUYER)
+    set_limit(share_agent, count)
+    try:
+        refused(create_mainer(net, BUYER, block), "Limit of mAIners reached")
+        refused(unlock(CONFIG), "Limit of mAIners reached")
+        set_limit(share_agent, count + 1)
+        assert "Paid" in ok(create_mainer(net, BUYER, block))
+    finally:
+        set_limit(share_agent, 100)
+
+    assert ok_nat(call(net.game_state, "getNumberMainerAgentsAdmin", f"(record {{ {own} }})", query=True)) == 0
+    set_limit(own, 0)
+    refused(unlock(CONFIG.replace("ShareAgent", "Own")), "Limit of mAIners reached")
+
+
 def test__whitelist_create_mainer(net: SimpleNamespace) -> None:
     unlocked = ok(call(net.game_state, "unlockUserMainerAgent", f'(record {{ paymentTransactionBlockId = 0 : nat64; owner = opt principal "{net.ids[BUYER]}"; mainerConfig = {CONFIG} }})'))
     fields = mainer_fields("", net.ids[BUYER], int(re.search(r"creationTimestamp = (\d+)", unlocked).group(1)), "Unlocked")
@@ -541,17 +583,7 @@ def test__buy_cycles(net: SimpleNamespace) -> None:
 
 def test__funnai_top_up(net: SimpleNamespace) -> None:
     """A FUNNAI top-up is a burn, so a transfer to GameState, the minting account."""
-    ledger = create_canister("5t")
-    init = (
-        f'(variant {{ Init = record {{ decimals = opt (8 : nat8); token_symbol = "FUNNAI"; token_name = "FUNNAI"; transfer_fee = 1 : nat; metadata = vec {{}}; '
-        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {net.account}; "
-        f"initial_balances = vec {{ record {{ {account(net.ids[BUYER])}; {100 * ICP} : nat }}; record {{ {account(net.ids[SELLER])}; {100 * ICP} : nat }} }}; "
-        f'archive_options = record {{ num_blocks_to_archive = 1000 : nat64; trigger_threshold = 2000 : nat64; controller_id = principal "{net.game_state}" }} }} }})'
-    )
-    install(ledger, "icrc1_ledger.wasm.gz", "--mode", "install", "--args", init)
-    ok(call(net.game_state, "setTokenLedgerCanisterId", f'("{ledger}")'))
-    ok(call(net.game_state, "setCyclesBalanceThresholdFunnaiTopups", "(0 : nat)"))
-    ok(call(net.game_state, "setFunnaiCyclesPrice", "(100_000_000_000 : nat)"))
+    ledger = funnai_ledger(net.game_state, [net.ids[BUYER], net.ids[SELLER]])
     method = "topUpCyclesForMainerAgentWithFunnai"
 
     refused(top_up(net, "buyers", BUYER, transfer(net.account, ICP, SELLER, ledger=ledger), method), "Payment verification failed")
