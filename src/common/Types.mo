@@ -469,6 +469,63 @@ module Types {
         resolvedBy : Principal;
     };
 
+    public type CloseMainerTransferFailureInput = {
+        transactionId : Nat;
+        note : Text;
+    };
+
+    // A reward that the token ledger has not confirmed. sentAt is null when it was certainly not paid. Otherwise it is
+    // the created_at_time of a transfer that may have gone through. The memo of that transfer is "reward <id>".
+    public type UnpaidReward = {
+        id : Nat;
+        challengeId : Text;
+        submissionId : Text;
+        owner : Principal;
+        amount : Nat;
+        recordedAt : Nat64;
+        sentAt : ?Nat64;
+        lastError : Text;
+    };
+
+    // rewards holds the oldest ones, total counts all
+    public type UnpaidRewards = {
+        total : Nat;
+        rewards : [UnpaidReward];
+    };
+
+    public type UnpaidRewardsResult = Result<UnpaidRewards, ApiError>;
+
+    // isPaid: true closes the rewards, false says that the ledger has no transfer for them, so they can be sent again
+    public type ResolveUnpaidRewardsInput = {
+        ids : [Nat];
+        isPaid : Bool;
+        note : Text;
+    };
+
+    // The team's share of a payment that the ICP ledger has not confirmed. The memo of the transfer is the payment block.
+    public type FailedTeamPayout = {
+        paymentTransactionBlockId : Nat64;
+        amountE8s : Nat;
+        recordedAt : Nat64;
+        reason : Text;
+    };
+
+    public type FailedTeamPayoutsResult = Result<[FailedTeamPayout], ApiError>;
+
+    public type CloseFailedTeamPayoutInput = {
+        paymentTransactionBlockId : Nat64;
+        note : Text;
+    };
+
+    public type ClosedPayout = {
+        payout : { #Reward : UnpaidReward; #TeamPayout : FailedTeamPayout };
+        closedAt : Nat64;
+        closedBy : Principal;
+        note : Text;
+    };
+
+    public type ClosedPayoutsResult = Result<[ClosedPayout], ApiError>;
+
     public type CanisterInput = {
         address : CanisterAddress;
         subnet : Text;

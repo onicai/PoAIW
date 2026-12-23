@@ -4,7 +4,7 @@ The smoke tests in ../test run on a dfx network without an ICP ledger, so they c
 This suite runs on an icp-cli local network, which has the ICP ledger, the CMC and the cycles ledger.
 It installs the GameState of the last release first and upgrades it to the new build, as on prd.
 
-`make test-payments` runs it, and test_payment_once.py after it. It needs in $WASM_DIR:
+`make test-payments` runs it, and test_payment_once.py and test_payouts.py after it. It needs in $WASM_DIR:
   game_state_canister.wasm, mainer_canister.wasm, mainer_creator_canister.wasm, funnai_treasury_canister.wasm: the new build
   released/game_state_canister.wasm and .did: the release to upgrade from
   icrc1_ledger.wasm.gz: an ICRC-1 ledger, for FUNNAI
@@ -101,8 +101,8 @@ def text_hash(text: str) -> int:
     return x
 
 
-def balance(principal: str) -> int:
-    return int(re.search(r"\d+", call(ICP_LEDGER, "icrc1_balance_of", f"({account(principal)})", query=True)).group())
+def balance(principal: str, ledger: str = ICP_LEDGER) -> int:
+    return int(re.search(r"\d+", call(ledger, "icrc1_balance_of", f"({account(principal)})", query=True)).group())
 
 
 def next_block() -> int:
@@ -140,13 +140,13 @@ def upgrade(net: SimpleNamespace) -> None:
     manage("start", net.game_state)
 
 
-def funnai_ledger(game_state: str, owners: list[str]) -> str:
-    """A FUNNAI ledger with 100 FUNNAI for each owner, and GameState open for FUNNAI top-ups"""
+def funnai_ledger(game_state: str, owners: list[str], minter: str = "") -> str:
+    """A FUNNAI ledger with 100 FUNNAI for each owner, and GameState open for FUNNAI top-ups. GameState mints, or the given minter."""
     ledger = create_canister("5t")
     balances = "; ".join(f"record {{ {account(owner)}; {100 * ICP} : nat }}" for owner in owners)
     init = (
         f'(variant {{ Init = record {{ decimals = opt (8 : nat8); token_symbol = "FUNNAI"; token_name = "FUNNAI"; transfer_fee = 1 : nat; metadata = vec {{}}; '
-        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {account(game_state)}; initial_balances = vec {{ {balances} }}; "
+        f"feature_flags = opt record {{ icrc2 = true }}; minting_account = {account(minter or game_state)}; initial_balances = vec {{ {balances} }}; "
         f'archive_options = record {{ num_blocks_to_archive = 1000 : nat64; trigger_threshold = 2000 : nat64; controller_id = principal "{game_state}" }} }} }})'
     )
     install(ledger, "icrc1_ledger.wasm.gz", "--mode", "install", "--args", init)
@@ -237,12 +237,16 @@ def net() -> SimpleNamespace:
     return n
 
 
-def registrar_identity(i: int) -> tuple[str, str]:
-    """The name and principal of a test identity, created when it does not exist yet"""
-    name = f"pay-registrar-{i}"
+def new_identity(name: str) -> str:
+    """The principal of a test identity, created when it does not exist yet. The network gave it no ICP."""
     if name not in icp("identity", "list").split():
         icp("identity", "new", name, "--storage", "plaintext")
-    return name, icp("identity", "principal", "--identity", name)
+    return icp("identity", "principal", "--identity", name)
+
+
+def registrar_identity(i: int) -> tuple[str, str]:
+    name = f"pay-registrar-{i}"
+    return name, new_identity(name)
 
 
 def top_up(net: SimpleNamespace, mainer: str, identity: str, block: int, method: str = "topUpCyclesForMainerAgent", owner: str = "") -> str:
@@ -588,6 +592,24 @@ def test__the_ledger_refuses_the_fee(net: SimpleNamespace) -> None:
     assert balance(net.game_state) == game_state_before + PRICE // 10
 
 
+def test__an_admin_closes_a_failure(net: SimpleNamespace) -> None:
+    """It leaves the list, and stays closed after an upgrade"""
+    known = settled_failures(net)
+    (transaction,) = re.findall(r"\btransactionId = (\d+)", call(net.game_state, "getMainerTransferFailuresAdmin", query=True))[:1]
+
+    def close(identity: str) -> str:
+        return call(net.game_state, "closeMainerTransferFailureAdmin", f'(record {{ transactionId = {transaction} : nat; note = "paid by hand" }})', identity)
+
+    refused(close(SELLER), "Unauthorized")
+    assert failures(net) == known
+    ok(close(ADMIN))
+    refused(close(ADMIN), "InvalidId")
+    upgrade(net)
+    assert len(failures(net)) == len(known) - 1
+    resolved = ok(call(net.game_state, "getResolvedMainerTransferFailuresAdmin", query=True))
+    assert f"transactionId = {transaction} " in resolved and 'resolvedNote = opt "paid by hand"' in resolved
+
+
 def test__the_transfer_of_the_fee_traps(net: SimpleNamespace) -> None:
     """The entry that was made before the transfer stays"""
     ok(call(net.game_state, "setTreasuryCanisterId", '("no principal")'))
@@ -692,6 +714,28 @@ def test__admin_completes_a_top_up(net: SimpleNamespace) -> None:
     ok(top_up(net, "buyers", ADMIN, transfer(net.account, ICP // 10, BUYER), method, BUYER))
 
 
+def set_minimum_top_up(net: SimpleNamespace, amount: int) -> None:
+    ok(call(net.game_state, "setMinimumMainerTopUpAdmin", f"({amount} : nat)"))
+
+
+def test__the_minimum_top_up(net: SimpleNamespace) -> None:
+    """A smaller payment is not redeemed, so an admin can still complete it, or lower the minimum"""
+    assert f"Ok = {ICP // 10} " in call(net.game_state, "getMinimumMainerTopUp", query=True)
+    memo = bound_memo(net.mainers["buyers"].address)
+    first, second = (transfer(net.account, amount, BUYER, memo=memo) for amount in (ICP // 10 - 1, ICP // 100))
+    refused(top_up(net, "buyers", BUYER, first), "below the minimum of 10000000 e8s")
+    refused(top_up_any(net, "buyers", STRANGER, first), "below the minimum of 10000000 e8s")
+    ok(top_up(net, "buyers", ADMIN, first, "completeTopUpCyclesForMainerAgentAdmin", BUYER))
+    refused(top_up(net, "buyers", BUYER, first), ALREADY_REDEEMED)
+
+    refused(call(net.game_state, "setMinimumMainerTopUpAdmin", "(0 : nat)", SELLER), "Unauthorized")
+    set_minimum_top_up(net, ICP // 100)
+    upgrade(net)
+    assert f"Ok = {ICP // 100} " in call(net.game_state, "getMinimumMainerTopUp", query=True)
+    ok(top_up_any(net, "buyers", STRANGER, second))
+    set_minimum_top_up(net, ICP // 10)
+
+
 def test__buy_cycles(net: SimpleNamespace) -> None:
     """Dapps such as Play the Chain let GameState pull their ICP. That still works, and pays for the cycles only."""
     recipient = f'variant {{ Canister = principal "{net.creator}" }}'
@@ -794,4 +838,64 @@ def test__a_sale_during_an_upgrade_stands(net: SimpleNamespace, stub: None, meth
     assert "Running" in answer and f'ownedBy = principal "{net.ids[buyer]}"' in answer
     assert owns(net, "traded", buyer) and not owns(net, "traded", seller)
     assert mainers_of(net, buyer).count(mainer.address) == 1
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
+
+
+# What a buyer needs for a reservation
+
+
+CHECK_SECONDS = 30  # how often GameState looks whether the buyer still has the ICP
+
+
+def fund(net: SimpleNamespace, name: str, amount: int) -> None:
+    net.ids[name] = new_identity(name)
+    transfer(account(net.ids[name]), amount, ADMIN)
+
+
+def test__a_reservation_needs_the_price(net: SimpleNamespace, stub: None) -> None:
+    """The price and two ledger fees are enough. The approval and the payment of that ICP don't end the reservation."""
+    buyer = "pay-exact"
+    ok(call(net.game_state, "setMarketplaceOpenAdmin", "(true)"))
+    ok(list_mainer(net, "sellers"))
+    fund(net, buyer, PRICE + 2 * FEE - 1)
+    refused(reserve(net, "sellers", buyer), "two ledger fees")
+    assert is_listed(net, "sellers") and not is_reserved(net, "sellers")
+
+    fund(net, buyer, 1)
+    ok(reserve(net, "sellers", buyer))
+    approve(net.game_state, PRICE + FEE, buyer)
+    time.sleep(CHECK_SECONDS + 5)
+    assert is_reserved(net, "sellers")
+    with held(net, "assignAdminRoleOnMainerCanister", lambda: purchase(net, "sellers", buyer)) as running:
+        assert balance(net.ids[buyer]) == 0
+        time.sleep(CHECK_SECONDS + 5)
+        assert is_reserved(net, "sellers") and not running.done()
+    ok(running.result())
+    assert owns(net, "sellers", buyer) and not owns(net, "sellers", SELLER)
+
+
+def test__reservations_without_a_purchase(net: SimpleNamespace, stub: None) -> None:
+    """One ends early when the ICP is gone, and an account gets three of them per hour"""
+    buyer, limit = "pay-undecided", "without buying them"
+    ok(list_mainer(net, "sellers", "pay-exact"))
+    ok(list_mainer(net, "buyers", BUYER))
+    fund(net, buyer, PRICE + 2 * FEE)
+    ok(reserve(net, "sellers", buyer))
+    transfer(account(net.ids[SELLER]), PRICE, buyer)
+    wait_until(lambda: not is_reserved(net, "sellers"), CHECK_SECONDS + 15)
+    assert is_listed(net, "sellers")
+
+    fund(net, buyer, 5 * PRICE)
+    ok(reserve(net, "sellers", buyer))
+    ok(cancel_reservation(net, "sellers", buyer))
+    ok(reserve(net, "sellers", buyer))
+    approve(net.game_state, PRICE + FEE, buyer)
+    ok(purchase(net, "sellers", buyer))  # does not count
+
+    ok(reserve(net, "buyers", buyer))
+    ok(cancel_reservation(net, "buyers", buyer))
+    refused(reserve(net, "buyers", buyer), limit)
+    assert is_listed(net, "buyers")
+    ok(reserve(net, "buyers", STRANGER))
+    ok(cancel_reservation(net, "buyers", STRANGER))
     ok(call(net.game_state, "setMarketplaceOpenAdmin", "(false)"))
