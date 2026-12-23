@@ -1053,7 +1053,7 @@ persistent actor class GameStateCanister() = this {
         return #Ok({ price = PRICE_FOR_SHARE_AGENT_ICP });
     };
 
-    // The least that a player can pay for a top-up. An admin can still complete a smaller one.
+    // The least ICP that a player can pay for a top-up. An admin can still complete a smaller one.
     var MINIMUM_MAINER_TOPUP_E8S : Nat = 10_000_000; // 0.1 ICP
 
     public shared (msg) func setMinimumMainerTopUpAdmin(amountE8s : Nat) : async Types.StatusCodeRecordResult {
@@ -7645,7 +7645,7 @@ persistent actor class GameStateCanister() = this {
             return #Err(#Other("Payment couldn't be verified"));
         };
         if (amountPaid < MINIMUM_MAINER_TOPUP_E8S) {
-            return #Err(#Other("The payment of " # Nat.toText(amountPaid) # " e8s is below the minimum of " # Nat.toText(MINIMUM_MAINER_TOPUP_E8S) # " e8s for a top-up"));
+            return #Err(#Other("The payment of " # Nat.toText(amountPaid) # " e8s is below the minimum of " # Nat.toText(MINIMUM_MAINER_TOPUP_E8S) # " e8s for a top-up. The ICP was received but gave no cycles: please ask the funnAI team to complete the top-up"));
         };
 
         let newTransactionEntry : Types.RedeemedTransactionBlock = {
