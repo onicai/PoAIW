@@ -27,6 +27,7 @@ import pytest
 HERE = Path(__file__).parent
 WASM_DIR = Path(os.environ["WASM_DIR"]).resolve()
 ICP_LEDGER = "ryjl3-tyaaa-aaaaa-aaaba-cai"
+ICP_MINTER = "rrkah-fqaaa-aaaaa-aaaaq-cai"
 ICP = 100_000_000
 FEE = 10_000
 PRICE = 2 * ICP
@@ -575,8 +576,7 @@ def test__disbursing_is_off(net: SimpleNamespace) -> None:
 
 def test__the_ledger_refuses_the_fee(net: SimpleNamespace) -> None:
     """The ledger takes no fee for a transfer to its minting account, so it refuses one with a fee"""
-    minter = re.search(r'principal "([^"]+)"', call(ICP_LEDGER, "icrc1_minting_account", query=True)).group(1)
-    ok(call(net.game_state, "setTreasuryCanisterId", f'("{minter}")'))
+    ok(call(net.game_state, "setTreasuryCanisterId", f'("{ICP_MINTER}")'))
     game_state_before = balance(net.game_state)
     try:
         sell(net)
