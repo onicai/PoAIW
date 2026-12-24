@@ -98,6 +98,13 @@ commands.
   a fix goes to that repo, and comes here with its next release. Its `README-instructions.md`
   describes how to take one over.
 
+## Security vulnerabilities
+
+This repo is public. When you find a flaw that an attacker could use, in code that is released or
+runs on prd, tell only the person. Do not write it in a commit, branch name, pull request, issue
+or CI run, and do not try it on a mainnet network. Follow "Security vulnerabilities" in
+`../README-prd-upgrade-commands.md`.
+
 ## Tests
 
 - `cicd-ubuntu` runs on every push that touches a Motoko canister or `requirements.txt`. For
