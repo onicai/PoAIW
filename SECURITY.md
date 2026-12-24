@@ -35,5 +35,5 @@ A flaw in the website or the backend canister belongs to
 you are not sure where it belongs, either repository is fine.
 
 Confirmed vulnerabilities in code that is released or runs live are published as
-[security advisories](https://github.com/onicai/PoAIW/security/advisories), with a
-CVE.
+[security advisories](https://github.com/onicai/PoAIW/security/advisories). We
+request a CVE for each.
